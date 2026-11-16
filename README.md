@@ -3,13 +3,11 @@
 <p align="center"><strong>领克8155车机 ADB 安装工具：Windows GUI，上传/安装/启动 APK。</strong></p>
 
 <p align="center">
-  <a href="https://github.com/DHJ999/lynk-adb-tool"><img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows" alt="Platform"></a>
-  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python"></a>
-  <a href="https://www.android.com/"><img src="https://img.shields.io/badge/Android-11-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android"></a>
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Language"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="License"></a>
   <a href="https://github.com/DHJ999/lynk-adb-tool/releases/latest"><img src="https://img.shields.io/github/v/release/DHJ999/lynk-adb-tool?style=flat-square&label=release" alt="Release"></a>
-  <a href="https://github.com/DHJ999/lynk-adb-tool/releases"><img src="https://img.shields.io/github/downloads/DHJ999/lynk-adb-tool/total?style=flat-square" alt="Downloads"></a>
-  <a href="https://github.com/DHJ999/lynk-adb-tool/stargazers"><img src="https://img.shields.io/github/stars/DHJ999/lynk-adb-tool?style=flat-square" alt="Stars"></a>
+  <a href="https://github.com/DHJ999/lynk-adb-tool/forks"><img src="https://img.shields.io/github/forks/DHJ999/lynk-adb-tool?style=flat-square&label=fork&logo=github" alt="GitHub forks"></a>
+  <a href="https://gitee.com/dhj285/lynk-adb-tool/stargazers"><img src="https://img.shields.io/gitee/stars/dhj285/lynk-adb-tool?style=flat-square&label=star&logo=gitee" alt="Gitee stars"></a>
 </p>
 
 > 在 25 款领克 03（OSN 2.0，车机代号 CS11 / geely_fx11，8155 平台）上测试编写。
