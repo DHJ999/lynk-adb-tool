@@ -49,6 +49,23 @@ ADB_PRESETS = [
     ("adb 版本", "adb", "version"),
 ]
 
+# ---- Lynk 管家一键授权 ----
+# 这台车机的原厂设置里没有「安装未知应用」页面，Lynk 管家要能装 APK
+# 必须靠这两条命令授一次（重启不丢，卸载才需重做）：
+#   1) appops REQUEST_INSTALL_PACKAGES allow   —— 允许发起安装
+#   2) pm grant WRITE_SECURE_SETTINGS          —— 允许自动开启无障碍服务
+# 两条都是幂等的，重复执行没有副作用。
+LYNK_PKG = "com.duan.lynkmanager"
+LYNK_GRANT_CMD = (
+    f"appops set {LYNK_PKG} REQUEST_INSTALL_PACKAGES allow"
+    f" && pm grant {LYNK_PKG} android.permission.WRITE_SECURE_SETTINGS"
+)
+# 授权结果自检：两条都通过才算成功
+LYNK_VERIFY_CMD = (
+    f"appops get {LYNK_PKG} REQUEST_INSTALL_PACKAGES; "
+    f"dumpsys package {LYNK_PKG} | grep 'WRITE_SECURE_SETTINGS: granted'"
+)
+
 # 主题：跟随 Windows 显示模式（注册表 AppsUseLightTheme，0=深色）
 def detect_dark_mode() -> bool:
     try:
@@ -2265,6 +2282,23 @@ class ShellWindow(tk.Toplevel):
         self._reflow_presets(5)
         self.bind("<Configure>", self._on_resize)
 
+        # ---- Lynk 管家一键授权（独立一行，不放网格，避免被多列拆散）----
+        # 这台车机没有「安装未知应用」设置页，Lynk 管家只能靠 adb 授权。
+        # 把两条命令合成一次点击，省去用户手输/粘错。
+        lynk_row = tk.Frame(preset, bg=PANEL)
+        lynk_row.pack(fill="x", padx=12, pady=(2, 8))
+        self.btn_lynk_grant = make_button(
+            lynk_row, "⚡ 一键授权 Lynk 管家", self.on_lynk_grant, accent=True)
+        self.btn_lynk_grant.pack(side="left")
+        self.lbl_lynk_state = tk.Label(
+            lynk_row, text="未检测", bg=PANEL, fg=FG_DIM,
+            font=("Microsoft YaHei UI", 9), anchor="w")
+        self.lbl_lynk_state.pack(side="left", padx=10)
+        tk.Label(lynk_row, text=f"{LYNK_PKG}", bg=PANEL, fg=FG_DIM,
+                 font=("Consolas", 8)).pack(side="right")
+        # 打开终端时先探一次当前状态，让用户知道要不要点
+        self.after(300, self.refresh_lynk_state)
+
         # 输入行
         entry_box = flat_panel(self)
         entry_box.pack(fill="x", padx=16, pady=4, ipady=8)
@@ -2427,6 +2461,97 @@ class ShellWindow(tk.Toplevel):
             self.mode_var.set(mode)
         self.cmd_var.set(cmd)
         self.on_run()
+
+    # ---------- Lynk 管家一键授权 ----------
+    def on_lynk_grant(self):
+        """执行两条授权命令，跑完自动回读状态确认。"""
+        if self.running:
+            return
+        if getattr(self.app, "busy", False):
+            self._append("⚠ 主窗口有操作进行中，等它结束再授权", "warn")
+            return
+        if not self.app.client.serial:
+            self._append("⚠ 没有连接车机，先选设备", "err")
+            return
+
+        self.running = True
+        self.mode_var.set("shell")
+        self.cmd_var.set(LYNK_GRANT_CMD)
+        self._append(f"[{time.strftime('%H:%M:%S')}] [authorize] {LYNK_GRANT_CMD}", "cmd")
+        self._append_info(f"开始授权 {LYNK_PKG} …")
+
+        def work():
+            code, out = self.app.client.shell_cmd(LYNK_GRANT_CMD, timeout=60)
+            self.after(0, lambda: self._lynk_grant_done(code, out))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _lynk_grant_done(self, code: int, out: str):
+        self.running = False
+        text = (out or "").strip()
+        if text:
+            self._append(text if text.endswith("\n") else text + "\n")
+
+        if code != 0:
+            self._append(f"✗ 授权命令返回码 {code}", "err")
+            self._append("  可能原因：包名不存在 / 车机未连 / adb 断开", "warn")
+            self.lbl_lynk_state.configure(text="授权失败", fg=RED)
+            return
+
+        # 立刻回读状态确认，不指望命令自身输出
+        ok, detail = self._probe_lynk_state()
+        if ok:
+            self._append("✓ 授权完成：安装权限 = allow，WRITE_SECURE_SETTINGS = granted", "ok")
+            self._append_info("现在可以在 Lynk 管家里点上传记录安装 APK 了（重启不丢，卸载才需重做）")
+            self.lbl_lynk_state.configure(text="✓ 已授权", fg=ACCENT)
+        else:
+            self._append(f"⚠ 命令执行了但状态未到位：{detail}", "warn")
+            self.lbl_lynk_state.configure(text="状态异常", fg=AMBER)
+
+    def _probe_lynk_state(self):
+        """回读两项权限。返回 (是否都通过, 描述)。"""
+        client = self.app.client
+        if not client.serial:
+            return False, "未连接设备"
+
+        code1, out1 = client.shell_cmd(
+            f"appops get {LYNK_PKG} REQUEST_INSTALL_PACKAGES", timeout=30)
+        code2, out2 = client.shell_cmd(
+            f"dumpsys package {LYNK_PKG} | grep 'WRITE_SECURE_SETTINGS: granted'",
+            timeout=30)
+
+        op_ok = code1 == 0 and "allow" in (out1 or "")
+        grant_ok = code2 == 0 and "granted=true" in (out2 or "")
+
+        if op_ok and grant_ok:
+            return True, "ok"
+        parts = []
+        if not op_ok:
+            parts.append(f"安装权限={(out1 or '').strip() or '读取失败'}")
+        if not grant_ok:
+            parts.append("WRITE_SECURE_SETTINGS 未授予")
+        return False, "；".join(parts)
+
+    def refresh_lynk_state(self):
+        """打开终端时探测一次，把当前状态显示在按钮旁边。"""
+        if not self.app.client.serial:
+            self.lbl_lynk_state.configure(text="未连接设备", fg=FG_DIM)
+            return
+
+        def work():
+            ok, detail = self._probe_lynk_state()
+            def upd():
+                if not self._alive():
+                    return
+                if ok:
+                    self.lbl_lynk_state.configure(text="✓ 已授权", fg=ACCENT)
+                elif detail == "未连接设备":
+                    self.lbl_lynk_state.configure(text="未连接设备", fg=FG_DIM)
+                else:
+                    self.lbl_lynk_state.configure(text="未授权，点左侧按钮", fg=AMBER)
+            self.after(0, upd)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def on_run(self):
         if self.running:

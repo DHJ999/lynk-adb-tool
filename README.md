@@ -39,7 +39,7 @@
 - 一键上传、安装、启动、卸载 APK
 - 列出已安装应用（应用名 + 包名），支持输入包名卸载
 - **导出 APK**：应用列表里选中应用一键导出到电脑，split APK 全部拉回
-- **命令终端**：手输任意 adb 命令，另有 15 条常用预设（设备信息、存储、电池、CPU/内存占用、截图到本地等）
+- **命令终端**：手输任意 adb 命令，另有 15 条常用预设（设备信息、存储、电池、CPU/内存占用、截图到本地等），内置 Lynk 管家一键授权
 - **链路诊断**：自动检测并修复 USB 掉线隐患（CarPlay 探测周期性重配 USB 导致 adb 断连）
 - 绕过车机 adbd 对 `install` 字符串的过滤
 - USB 断线自动重连，失败自动重试
@@ -84,6 +84,21 @@
 重连 adb / adb 版本
 
 「截图到本地」会 `screencap` 后拉回 `logs\car_shot_<时间戳>.png` 并清掉设备端临时文件。
+
+### Lynk 管家一键授权
+
+预设命令下方有 **⚡ 一键授权 Lynk 管家** 按钮。这台车机的原厂设置里没有「安装未知应用」页面，
+Lynk 管家要能装 APK 必须靠 adb 授两条权限：
+
+```bash
+appops set com.duan.lynkmanager REQUEST_INSTALL_PACKAGES allow
+pm grant com.duan.lynkmanager android.permission.WRITE_SECURE_SETTINGS
+```
+
+- 一次点击执行两条，都是幂等的，重复点无副作用
+- 点完自动回读状态确认，按钮旁显示「✓ 已授权」或「未授权，点左侧按钮」
+- 打开终端时会先探测一次当前状态
+- **重启不丢，卸载 Lynk 管家才需重做**
 
 ## 导出 APK
 
