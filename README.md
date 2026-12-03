@@ -5,9 +5,9 @@
 <p align="center">
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Language"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="License"></a>
-  <a href="https://github.com/DHJ999/lynk-adb-tool/releases/latest"><img src="https://img.shields.io/github/v/release/DHJ999/lynk-adb-tool?style=flat-square&label=release" alt="Release"></a>
-  <a href="https://github.com/DHJ999/lynk-adb-tool/forks"><img src="https://img.shields.io/github/forks/DHJ999/lynk-adb-tool?style=flat-square&label=fork&logo=github" alt="GitHub forks"></a>
-  <a href="https://github.com/DHJ999/lynk-adb-tool/stargazers"><img src="https://img.shields.io/github/stars/DHJ999/lynk-adb-tool?style=flat-square&label=star&logo=github" alt="GitHub stars"></a>
+  <a href="https://gitee.com/dhj285/lynk-adb-tool/releases"><img src="https://img.shields.io/badge/release-v1.2.1-01AAFF?style=flat-square" alt="Release"></a>
+  <a href="https://gitee.com/dhj285/lynk-adb-tool"><img src="https://gitee.com/dhj285/lynk-adb-tool/badge/fork.svg?theme=dark" alt="Gitee forks"></a>
+  <a href="https://gitee.com/dhj285/lynk-adb-tool/stargazers"><img src="https://gitee.com/dhj285/lynk-adb-tool/badge/star.svg?theme=dark" alt="Gitee stars"></a>
 </p>
 
 > 在 25 款领克 03（OSN 2.0，车机代号 CS11 / geely_fx11，8155 平台）上测试编写。
