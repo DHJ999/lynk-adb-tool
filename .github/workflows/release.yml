@@ -68,6 +68,7 @@ jobs:
         run: python -m PyInstaller --noconfirm --clean LynkAdbTool.spec
 
       - name: Assemble release
+        id: assemble
         shell: pwsh
         run: |
           $out = "dist\LynkAdbTool"
@@ -81,17 +82,25 @@ jobs:
           Copy-Item "LICENSE" "$out\"
           $p = Start-Process -FilePath "$out\LynkAdbTool.exe" -ArgumentList "--selftest" -PassThru -Wait
           if ($p.ExitCode -ne 0) { throw "Bundled exe selftest failed with exit code $($p.ExitCode)" }
-          Compress-Archive -Path "$out\*" -DestinationPath "LynkAdbTool-win64.zip" -Force
+          $ver = ""
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -match '^v(.+)$') {
+            $ver = $Matches[1]
+          }
+          $zipName = if ($ver) { "LynkAdbTool-win64-$ver.zip" } else { "LynkAdbTool-win64.zip" }
+          $artifactName = if ($ver) { "LynkAdbTool-win64-$ver" } else { "LynkAdbTool-win64" }
+          Compress-Archive -Path "$out\*" -DestinationPath $zipName -Force
+          "zip_name=$zipName" >> $env:GITHUB_OUTPUT
+          "artifact_name=$artifactName" >> $env:GITHUB_OUTPUT
 
       - name: Upload build artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: LynkAdbTool-win64
-          path: LynkAdbTool-win64.zip
+          name: ${{ steps.assemble.outputs.artifact_name }}
+          path: ${{ steps.assemble.outputs.zip_name }}
 
       - name: Upload release asset
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          files: LynkAdbTool-win64.zip
+          files: ${{ steps.assemble.outputs.zip_name }}
           generate_release_notes: true
