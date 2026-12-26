@@ -13,19 +13,37 @@
 """
 import os
 import queue
-import re
-import shlex
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import tkinter as tk
-import zipfile
 from tkinter import filedialog, messagebox, scrolledtext, ttk
+# 同时保留原 lynk_adb_tool 模块的公开名字，兼容既有调用与测试
+from lynk_adb_core import (
+    ACTIVITY_RE,
+    ADB_CANDIDATES,
+    APP_DIR,
+    AdbClient,
+    DEVICE_STATES,
+    LABEL_WORKERS,
+    PKG_RE,
+    REMOTE_APK,
+    app_dir,
+    apply_window_icon,
+    asset_path,
+    enable_dpi_awareness,
+    find_aapt2,
+    find_adb,
+    is_valid_component,
+    is_valid_package,
+    parse_apk_metadata,
+    parse_devices,
+    split_command_line,
+    window_icon,
+)
 
 APP_TITLE = "领克车机 ADB 工具"
-REMOTE_APK = "/data/local/tmp/upload.apk"
 FEEDBACK_EMAIL = "hjd2002@yeah.net"
 
 # 命令终端的预设命令：(按钮名, 模式, 命令)
@@ -60,14 +78,17 @@ LYNK_GRANT_CMD = (
     f"appops set {LYNK_PKG} REQUEST_INSTALL_PACKAGES allow"
     f" && pm grant {LYNK_PKG} android.permission.WRITE_SECURE_SETTINGS"
 )
-# 授权结果自检：两条都通过才算成功
+# 授权结果自检：一次 shell 往返读回两条权限，用固定分隔符切开再分别判断
+LYNK_PROBE_MARK = "__LYNK_SPLIT__"
 LYNK_VERIFY_CMD = (
     f"appops get {LYNK_PKG} REQUEST_INSTALL_PACKAGES; "
+    f"echo {LYNK_PROBE_MARK}; "
     f"dumpsys package {LYNK_PKG} | grep 'WRITE_SECURE_SETTINGS: granted'"
 )
 
 # 主题：跟随 Windows 显示模式（注册表 AppsUseLightTheme，0=深色）
 def detect_dark_mode() -> bool:
+    k = None
     try:
         import winreg
         k = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
@@ -76,6 +97,13 @@ def detect_dark_mode() -> bool:
         return light == 0
     except Exception:
         return True   # 读不到默认深色
+    finally:
+        if k is not None:
+            try:
+                import winreg
+                winreg.CloseKey(k)
+            except Exception:
+                pass
 
 THEMES = {
     "dark": dict(BG="#16181D", PANEL="#1F232B", PANEL2="#262B34", FG="#E8EDF2",
@@ -105,6 +133,41 @@ def set_theme_globals(is_dark: bool):
     ACCENT, ACCENT_FG = _T["ACCENT"], _T["ACCENT_FG"]
     RED, AMBER, BORDER = _T["RED"], _T["AMBER"], _T["BORDER"]
     HOVER, HOVER_ACCENT = _T["HOVER"], _T["HOVER_ACCENT"]
+
+
+THEME_COLOR_OPTIONS = (
+    "background", "foreground", "activebackground", "activeforeground",
+    "selectbackground", "selectforeground", "highlightbackground",
+    "highlightcolor", "insertbackground", "selectcolor", "troughcolor",
+    "bordercolor", "lightcolor", "darkcolor", "disabledbackground",
+    "disabledforeground",
+)
+
+
+def recolor_widget_tree(widget, mapping):
+    """把已打开窗口的旧主题颜色映射成新主题颜色，保留窗口内容与状态。"""
+    if not mapping:
+        return
+    for attr in ("_bg", "_fg", "_hbg"):
+        old = getattr(widget, attr, None)
+        if isinstance(old, str) and old.lower() in mapping:
+            setattr(widget, attr, mapping[old.lower()])
+    for opt in THEME_COLOR_OPTIONS:
+        try:
+            old = widget.cget(opt)
+        except Exception:
+            continue
+        if isinstance(old, str) and old.lower() in mapping:
+            try:
+                widget.configure(**{opt: mapping[old.lower()]})
+            except tk.TclError:
+                pass
+    try:
+        children = widget.winfo_children()
+    except tk.TclError:
+        return
+    for child in children:
+        recolor_widget_tree(child, mapping)
 
 
 def make_button(parent, text, command, accent=False, danger=False):
@@ -151,899 +214,176 @@ def flat_panel(parent) -> tk.Frame:
                     highlightbackground=BORDER, highlightcolor=BORDER)
 
 
-def app_dir() -> str:
-    """源码运行时是 .py 所在目录；PyInstaller 打包后是 exe 所在目录。"""
-    if getattr(sys, "frozen", False):
-        return os.path.dirname(os.path.abspath(sys.executable))
-    return os.path.dirname(os.path.abspath(__file__))
-
-
-APP_DIR = app_dir()
-
-
-def enable_dpi_awareness():
-    """声明 DPI 感知：高缩放屏上字体由系统按矢量渲染，不再被拉伸发糊。
-    必须在创建 tk.Tk() 之前调用。用 system-aware（1），tkinter 对
-    per-monitor 的 WM_DPICHANGED 支持不好，跨屏拖动会乱。"""
-    if os.name != "nt":
-        return
-    import ctypes
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
-        try:
-            ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
-
-
-def asset_path(*parts) -> str:
-    """资源文件路径：源码运行时在 APP_DIR，PyInstaller 打包后在 _MEIPASS。"""
-    for base in (APP_DIR, getattr(sys, "_MEIPASS", APP_DIR)):
-        p = os.path.join(base, *parts)
-        if os.path.isfile(p):
-            return p
-    return ""
-
-
-def window_icon():
-    """窗口图标路径：源码运行在 assets/，打包后在 _internal/assets/。"""
-    return asset_path("assets", "icon.ico")
-
-
-def apply_window_icon(window):
-    """给窗口挂自定义图标；找不到图标文件时静默跳过（保留默认）。"""
-    p = window_icon()
-    if p:
-        try:
-            window.iconbitmap(p)
-        except Exception:
-            pass
-
-ADB_CANDIDATES = [
-    os.path.join(APP_DIR, "tools", "adb", "adb.exe"),
-    os.path.join(APP_DIR, "tools", "platform-tools", "adb.exe"),
-    os.path.expandvars(r"%ANDROID_HOME%\platform-tools\adb.exe"),
-    os.path.expandvars(r"%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe"),
-    r"D:\Android\Sdk\platform-tools\adb.exe",
-    r"C:\Android\Sdk\platform-tools\adb.exe",
-    r"D:\Android\platform-tools\adb.exe",
-]
-
-
-def find_adb() -> str:
-    for p in ADB_CANDIDATES:
-        if p and os.path.isfile(p):
-            return p
-    # PATH 兜底
-    for d in os.environ.get("PATH", "").split(os.pathsep):
-        for name in ("adb.exe", "adb"):
-            cand = os.path.join(d, name)
-            if os.path.isfile(cand):
-                return cand
-    return "adb"
-
-
-def find_aapt2() -> str:
-    """从 SDK build-tools 里找最新的 aapt2，用来解析包名。
-    查找顺序：环境变量 LYNK_AAPT2 → 程序自带 tools\\aapt2 → 各 SDK 的 build-tools 最新版。"""
-    env = os.environ.get("LYNK_AAPT2", "").strip()
-    if env and os.path.isfile(env):
-        return env
-
-    local = os.path.join(APP_DIR, "tools", "aapt2", "aapt2.exe")
-    if os.path.isfile(local):
-        return local
-
-    sdk_roots = [
-        os.path.expandvars(r"%ANDROID_HOME%"),
-        os.path.expandvars(r"%ANDROID_SDK_ROOT%"),
-        os.path.expandvars(r"%LOCALAPPDATA%\Android\Sdk"),
-        r"D:\Android\Sdk",
-        r"C:\Android\Sdk",
-        r"E:\Android\Sdk",
-    ]
-    # 顺带按「adb 所在目录的父级 / 同级」推测，覆盖 SDK 被改名或放在非标准盘的情况
-    adb = find_adb()
-    if os.path.isfile(adb):
-        adb_dir = os.path.dirname(adb)
-        sdk_roots.append(os.path.dirname(adb_dir))           # <sdk>/platform-tools
-        sdk_roots.append(os.path.join(os.path.dirname(adb_dir), "sdk"))
-
-    best, best_ver = "", (-1, -1, -1)
-    for root in sdk_roots:
-        if not root:
-            continue
-        bt = os.path.join(root, "build-tools")
-        if not os.path.isdir(bt):
-            continue
-        for ver in os.listdir(bt):
-            exe = os.path.join(bt, ver, "aapt2.exe")
-            if not os.path.isfile(exe):
-                continue
-            try:
-                key = tuple(int(x) for x in ver.split(".")[:3])
-            except Exception:
-                continue  # 跳过 36.0.0-rc1 之类
-            key = key + (0,) * (3 - len(key))
-            if key > best_ver:
-                best, best_ver = exe, key
-    return best
-
-
-# adb devices 行尾可能出现的合法状态词；用来挡掉 daemon 提示行等噪声
-DEVICE_STATES = {
-    "device", "offline", "unauthorized", "authorizing", "connecting",
-    "bootloader", "recovery", "rescue", "sideload", "host", "no", "unknown",
-}
-
-
-def parse_devices(out: str):
-    """解析 `adb devices` 输出 → [(serial, state), ...]。
-
-    adb 启动守护进程时会往输出里掺 `* daemon not running...` / `* daemon started
-    successfully`，另外还有 `List of devices attached` 表头。这些行不能当成设备，
-    否则会冒出 serial 为 "*" 的幽灵设备，导致误弹设备选择框。
-    """
-    rows = []
-    for line in out.splitlines():
-        line = line.strip()
-        if not line or line.startswith("*") or line.startswith("List of devices"):
-            continue
-        if "daemon" in line:
-            continue
-        parts = line.split()
-        if len(parts) < 2 or parts[1] not in DEVICE_STATES:
-            continue
-        rows.append((parts[0], parts[1]))
-    return rows
-
-
-class AdbClient:
-    """带自动重连的 adb 封装。所有方法阻塞，必须放后台线程跑。"""
-
-    def __init__(self, adb_path: str, log, aapt2: str = ""):
-        self.adb = adb_path
-        self.log = log
-        self.aapt2 = aapt2
-        self.serial = None
-        self.model = ""          # 当前目标设备型号（卸载确认时展示，防打错设备）
-        self.label_cache = {}    # {包名: 应用名}，落盘到 label_cache.json，重开秒出
-        self.cache_file = os.path.join(APP_DIR, "label_cache.json")
-        try:
-            if os.path.isfile(self.cache_file):
-                import json
-                with open(self.cache_file, encoding="utf-8") as f:
-                    self.label_cache = json.load(f)
-        except Exception:
-            pass
-
-    def save_label_cache(self):
-        try:
-            import json
-            with open(self.cache_file, "w", encoding="utf-8") as f:
-                json.dump(self.label_cache, f, ensure_ascii=False)
-        except Exception:
-            pass
-
-    # ---------- 低层 ----------
-    @staticmethod
-    def _spawn(cmd, timeout):
-        try:
-            p = subprocess.run(
-                cmd, capture_output=True, text=True,
-                encoding="utf-8", errors="replace", timeout=timeout,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
-            return p.returncode, (p.stdout or "") + (p.stderr or "")
-        except subprocess.TimeoutExpired:
-            return -1, "命令超时"
-        except FileNotFoundError:
-            return -1, f"找不到 adb：{cmd[0]}"
-        except Exception as e:
-            return -1, str(e)
-
-    def _run(self, args, timeout=60):
-        cmd = [self.adb] + args
-        if self.serial:
-            cmd[1:1] = ["-s", self.serial]
-        return self._spawn(cmd, timeout)
-
-    @staticmethod
-    def _is_link_error(out: str) -> bool:
-        """只匹配 adb 链路层的完整错误短语，避免把正常输出误判成断链。"""
-        out = out.strip()
-        phrases = (
-            "error: closed",          # 传输被关闭（车机 adbd 常见）
-            "error: device",          # error: device offline / device not found
-            "device offline",
-            "offline device",
-            "no devices",             # no devices/emulators found
-            "no emulators found",
-            "cannot connect",
-        )
-        return any(p in out for p in phrases)
-
-    def _restart_server(self):
-        self._run(["kill-server"], timeout=15)
-        time.sleep(1)
-        self._run(["start-server"], timeout=20)
-
-    def _wait_devices(self, seconds=24):
-        """轮询设备列表直到有设备上线或超时。返回 {serial: state}。"""
-        deadline = time.time() + seconds
-        states = {}
-        while time.time() < deadline:
-            code, out = self._run(["devices"], timeout=15)
-            states = dict(parse_devices(out))
-            if "device" in states.values():
-                return states
-            time.sleep(2)
-        return states
-
-    def _health(self):
-        """恢复 adb 链路。先温和处理（不动 adb server，避免殃及其他 adb 工作流），
-        目标掉线或服务器无设备时才 kill-server。返回 (ok, 信息)。"""
-        states = dict(self.list_devices())
-
-        # 1) 目标设备仍在线：温和重置该传输通道即可
-        if self.serial and states.get(self.serial) == "device":
-            self._run(["reconnect"], timeout=10)
-            time.sleep(1)
-            return True, f"{self.serial} 在线（已温和重连）"
-
-        # 2) 没有指定目标且有任何在线设备：直接可用（由上层选择流程决定目标）
-        if "device" in states.values() and not self.serial:
-            return True, "、".join(f"{s}({st})" for s, st in states.items())
-
-        # 3) 目标 offline：重启 server 并等待恢复
-        if self.serial and states.get(self.serial) == "offline":
-            self._restart_server()
-            states = self._wait_devices()
-            if states.get(self.serial) == "device":
-                return True, f"{self.serial} 已恢复"
-            return False, "设备 offline：拔插 USB 或重启车机再试"
-
-        # 4) 没有任何在线设备：server 可能卡死，重启后等待
-        self._restart_server()
-        states = self._wait_devices()
-        if "device" in states.values():
-            return True, "、".join(f"{s}({st})" for s, st in states.items())
-        if "unauthorized" in states.values():
-            return False, "设备未授权：看车机屏幕点「允许 USB 调试」，勾选「一律允许」"
-        if "offline" in states.values():
-            return False, "设备 offline：拔插 USB 或重启 adb（本工具已重试过），换一个车机 USB 口"
-        return False, "未检测到设备（检查 USB 线与开发者选项里的 USB 调试）"
-
-    # ---------- 对外 ----------
-    def list_devices(self):
-        """[(serial, state), ...]"""
-        code, out = self._run(["devices"], timeout=15)
-        return parse_devices(out)
-
-    def query_model(self, serial: str):
-        """查询指定设备的型号。返回 (型号, 是否领克车机)。"""
-        code, out = self._spawn(
-            [self.adb, "-s", serial, "shell",
-             "getprop ro.product.model; getprop ro.product.manufacturer"],
-            timeout=20,
-        )
-        lines = [l.strip() for l in out.splitlines() if l.strip()]
-        model = lines[0] if lines else ""
-        manu = lines[1].lower() if len(lines) > 1 else ""
-        is_lynk = bool(re.search(r"CS\d+", model)) or "geely" in manu or "ecarx" in manu
-        return model or "未知型号", is_lynk
-
-    def run_retry(self, args, timeout=120, retries=3, label=""):
-        """执行 adb 命令；链路错误时自动重连重试。"""
-        last = ""
-        for i in range(retries):
-            code, out = self._run(args, timeout=timeout)
-            if not self._is_link_error(out):
-                return code, out
-            last = out.strip().splitlines()[-1] if out.strip() else "未知链路错误"
-            if i < retries - 1:
-                self.log(f"⚠ 链路中断（{last}），第 {i + 1} 次自动重连…")
-                ok, _ = self._health()
-                if not ok:
-                    return -1, "车机未连接"
-        return -1, last
-
-    def device_info(self):
-        code, out = self.run_retry(
-            ["shell", "getprop ro.product.model; getprop ro.build.version.release"],
-            timeout=30, retries=2,
-        )
-        lines = [l.strip() for l in out.splitlines() if l.strip()]
-        if len(lines) >= 2:
-            return f"{lines[0]} · Android {lines[1]}"
-        return "已连接"
-
-    def _pm_paths(self, flag: str):
-        """pm list packages -f：一次拿全部包的 APK 路径，省掉每包一次 pm path。"""
-        code, out = self.run_retry(
-            ["shell", "pm", "list", "packages", "-f", flag],
-            timeout=60, retries=2,
-        )
-        paths = {}
-        for line in out.splitlines():
-            if not line.startswith("package:"):
-                continue
-            body = line.split(":", 1)[1].strip()
-            if "=" in body:
-                apk, pkg = body.rsplit("=", 1)
-                paths[pkg.strip()] = apk.strip()
-        return paths
-
-    def list_apps(self, include_system=False, progress=None):
-        """返回 [(应用名, 包名, 用户/系统), ...]。
-
-        每个包要 2-3 次 adb 往返才能取到应用名，串行跑 100 个应用要几分钟；
-        用 6 线程并发取 label，快一个数量级。结果按包名排序保持稳定。
-        """
-        import concurrent.futures
-
-        user_paths = self._pm_paths("-3")
-        system_paths = self._pm_paths("-s") if include_system else {}
-        packages = sorted(set(user_paths) | set(system_paths))
-        total = len(packages)
-        labels = {}
-        done = 0
-        lock = threading.Lock()
-
-        def work(pkg: str) -> str:
-            nonlocal done
-            label = self.label_cache.get(pkg)
-            if label is None:
-                label = self.package_label(pkg, user_paths.get(pkg)
-                                           or system_paths.get(pkg))
-                if label:
-                    self.label_cache[pkg] = label
-            with lock:
-                done += 1
-                if progress:
-                    progress(done, total, pkg)
-            return label
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-            futures = {pool.submit(work, pkg): pkg for pkg in packages}
-            for fut in concurrent.futures.as_completed(futures):
-                pkg = futures[fut]
-                try:
-                    labels[pkg] = fut.result()
-                except Exception:
-                    labels[pkg] = ""
-
-        self.save_label_cache()
-        rows = []
-        for pkg in packages:
-            kind = "系统" if pkg in system_paths else "用户"
-            rows.append((labels.get(pkg) or "—", pkg, kind))
-        return rows
-
-    def package_label(self, pkg: str, apk_path: str = None) -> str:
-        """用 AndroidManifest + resources.arsc 生成 mini APK，取应用名。"""
-        if not self.aapt2:
-            return ""
-
-        apk = apk_path or ""
-        if not apk:
-            _, out = self.run_retry(
-                ["shell", "pm", "path", pkg], timeout=30, retries=1
-            )
-            for line in out.splitlines():
-                if line.startswith("package:") and line.rstrip().endswith("base.apk"):
-                    apk = line.split(":", 1)[1].strip()
-                    break
-            if not apk:
-                for line in out.splitlines():
-                    if line.startswith("package:"):
-                        apk = line.split(":", 1)[1].strip()
-                        break
-        if not apk:
-            return ""
-
-        # 设备端临时文件名必须唯一：取标签是 6 线程并发跑的，
-        # 若只用 pid（进程级）命名，各线程会抢写同一个文件、并在 finally 里互删。
-        safe_pkg = re.sub(r"[^0-9A-Za-z._-]", "_", pkg)[:40]
-        tag = f"{safe_pkg}_{threading.get_ident()}"
-        remote_manifest = f"/data/local/tmp/lynk_{tag}_m.xml"
-        remote_res = f"/data/local/tmp/lynk_{tag}_r.arsc"
-        extract = (
-            f"unzip -p '{apk}' AndroidManifest.xml > '{remote_manifest}' 2>/dev/null; "
-            f"unzip -p '{apk}' resources.arsc > '{remote_res}' 2>/dev/null"
-        )
-        self.run_retry(["shell", extract], timeout=60, retries=1)
-
-        try:
-            with tempfile.TemporaryDirectory(prefix="lynk_label_") as td:
-                local_manifest = os.path.join(td, "AndroidManifest.xml")
-                local_res = os.path.join(td, "resources.arsc")
-                if self._pull_quiet(remote_manifest, local_manifest) and \
-                        self._pull_quiet(remote_res, local_res):
-                    mini = os.path.join(td, "mini.apk")
-                    try:
-                        with zipfile.ZipFile(mini, "w", zipfile.ZIP_DEFLATED) as z:
-                            z.write(local_manifest, "AndroidManifest.xml")
-                            z.write(local_res, "resources.arsc")
-                        label = self._aapt_label(mini)
-                        if label:
-                            return label
-                    except Exception:
-                        pass
-
-                # 少数设备没有 unzip：退回拉完整 base.apk
-                full = os.path.join(td, "base.apk")
-                if self._pull_quiet(apk, full):
-                    return self._aapt_label(full)
-                return ""
-        finally:
-            self._run(
-                ["shell", f"rm -f '{remote_manifest}' '{remote_res}'"],
-                timeout=10,
-            )
-
-    def _pull_quiet(self, remote: str, local: str) -> bool:
-        code, _ = self.run_retry(
-            ["pull", remote, local], timeout=180, retries=1
-        )
-        return code == 0 and os.path.isfile(local) and os.path.getsize(local) > 0
-
-    def _aapt_label(self, apk: str) -> str:
-        try:
-            p = subprocess.run(
-                [self.aapt2, "dump", "badging", apk],
-                capture_output=True, text=True,
-                encoding="utf-8", errors="replace", timeout=30,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
-        except Exception:
-            return ""
-        default = ""
-        for line in (p.stdout or "").splitlines():
-            if line.startswith("application-label-zh-CN:"):
-                return line.split(":", 1)[1].strip().strip("'")
-            if line.startswith("application-label-zh:"):
-                default = line.split(":", 1)[1].strip().strip("'")
-            elif line.startswith("application-label:") and not default:
-                default = line.split(":", 1)[1].strip().strip("'")
-        return default
-
-    def push(self, local_apk, progress=None):
-        """上传 APK。progress 回调传 0~100 整数百分比（解析 adb push 自带的
-        `[ 45%]` 输出），失败时清理设备端残留的半截文件。
-
-        这里刻意不再用 `adb shell stat` 轮询设备端大小：progress 回调传的是
-        真实的传输百分比，且不会在本就不稳的 USB 链路上再开一条并发通道。
-        """
-        size = os.path.getsize(local_apk)
-        self.log(f"上传 {os.path.basename(local_apk)}（{size / 1048576:.1f} MB）→ {REMOTE_APK}")
-
-        cmd = [self.adb]
-        if self.serial:
-            cmd[1:1] = ["-s", self.serial]
-        cmd += ["push", local_apk, REMOTE_APK]
-
-        last_err = ""
-        for attempt in range(3):
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    text=True, encoding="utf-8", errors="replace",
-                                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-            chunks = []
-            last_pct = [-1]
-
-            def pump():
-                """边读边解析进度，同时把管道排空（否则输出多了会卡住 adb）。"""
-                tail = ""
-                while True:
-                    chunk = proc.stdout.read(256) if proc.stdout else ""
-                    if not chunk:
-                        break
-                    chunks.append(chunk)
-                    tail = (tail + chunk)[-200:]
-                    hit = None
-                    for m in re.finditer(r"\[\s*(\d{1,3})%\]", tail):
-                        hit = int(m.group(1))
-                    if hit is not None and hit != last_pct[0]:
-                        last_pct[0] = hit
-                        if progress:
-                            progress(min(99, hit))
-
-            reader = threading.Thread(target=pump, daemon=True)
-            reader.start()
-            try:
-                proc.wait(timeout=600)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                try:
-                    proc.wait(timeout=10)
-                except Exception:
-                    pass
-            finally:
-                reader.join(timeout=5)
-
-            if proc.returncode == 0:
-                # 设备端核对大小，防止半截文件被当成装好了
-                _, sz_out = self.run_retry(
-                    ["shell", f"stat -c %s {REMOTE_APK}"], timeout=30, retries=2
-                )
-                remote_size = None
-                for line in sz_out.splitlines():
-                    if line.strip().isdigit():
-                        remote_size = int(line.strip())
-                if remote_size is not None and remote_size != size:
-                    self.log(f"✗ 上传不完整：设备端 {remote_size} 字节 / 本地 {size} 字节")
-                    self.cleanup_remote(REMOTE_APK)
-                    return False
-                if progress:
-                    progress(100)
-                self.log("✓ 上传完成")
-                return True
-
-            last_err = "".join(chunks).strip()
-            last_err = last_err.splitlines()[-1] if last_err else f"exit={proc.returncode}"
-            if not self._is_link_error(last_err) or attempt == 2:
-                break
-            self.log(f"⚠ 链路中断（{last_err}），第 {attempt + 1} 次自动重连…")
-            ok, _ = self._health()
-            if not ok:
-                break
-
-        self.log(f"✗ 上传失败：{last_err}")
-        self.cleanup_remote(REMOTE_APK)   # 清掉半截残留
-        return False
-
-    @staticmethod
-    def _fail_reason(text: str) -> str:
-        m = re.search(r"Failure\s*\[([^\]]+)\]", text)
-        if m:
-            return m.group(1)
-        return text.splitlines()[-1] if text else "未知原因"
-
-    def _pm_install(self):
-        """关键：命令字符串里不能出现连续的 install，用 ins''tall 绕过 adbd 过滤。"""
-        code, out = self.run_retry(
-            ["shell", "pm ins''tall -r " + REMOTE_APK], timeout=300, retries=3
-        )
-        return out.strip()
-
-    def install(self, pkg=""):
-        self.log("开始安装（已启用 install 过滤绕过）…")
-        text = self._pm_install()
-        if "Success" in text:
-            self.log("✓ 安装成功")
-            return True, ""
-        reason = self._fail_reason(text)
-
-        # 重签名包必然踩这个：签名与已装版本不同，必须先卸旧版。
-        # 自动重试一次，避免在车边手动来回点。
-        if pkg and "UPDATE_INCOMPATIBLE" in reason:
-            self.log("⚠ 签名与已装版本不同（重签名包的正常现象），先卸载旧版再装…")
-            if self.uninstall(pkg, quiet=True):
-                text = self._pm_install()
-                if "Success" in text:
-                    self.log(f"✓ 卸载旧版后安装成功（{pkg}）")
-                    return True, ""
-                self.log(f"✗ 旧版已卸载，但安装仍失败：{self._fail_reason(text)}")
-                self.log("⚠ 当前车机上已没有该应用，需要时用 rollback 装回官方原包")
-                return False, self._fail_reason(text)
-
-        self.log(f"✗ 安装失败：{reason}")
-        return False, reason
-
-    def uninstall(self, pkg, quiet=False):
-        # 包名要拼进 shell 命令，先做白名单校验：aapt2 解析出的字符串若不合法，
-        # 像 "x; rm -rf /" 这种会被带到设备端执行。
-        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+", pkg or ""):
-            self.log(f"✗ 包名不合法，已拒绝执行：{pkg!r}")
-            return False
-        if not quiet:
-            self.log(f"卸载 {pkg} …")
-        code, out = self.run_retry(
-            ["shell", "pm unin''stall '" + pkg + "'"], timeout=120, retries=2
-        )
-        ok = "Success" in out or "not installed" in out.lower()
-        if ok:
-            if not quiet:
-                self.log(f"✓ 已卸载 {pkg}")
-        else:
-            self.log(f"✗ 卸载失败：{out.strip().splitlines()[-1] if out.strip() else '无输出'}")
-        return ok
-
-    def logcat(self, lines=1500):
-        """抓最近若干行日志（先落设备文件再拉，避免 USB 大输出断链）。"""
-        self.log(f"抓取日志（最近 {lines} 行）…")
-        remote = f"/data/local/tmp/lc_{int(time.time())}.txt"   # 每次唯一，避免并发互踩
-        cmd = f"logcat -d -t {lines} > {remote}"
-        self.run_retry(["shell", cmd], timeout=120, retries=2)
-        code, out = self.run_retry(
-            ["shell", f"wc -l {remote}"], timeout=30, retries=2
-        )
-        self.log(f"设备端日志行数：{out.strip()}")
-        return remote
-
-    def cleanup_remote(self, path):
-        """拉取完成后清掉设备端临时文件，避免 /data/local/tmp 堆垃圾。"""
-        self._run(["shell", f"rm -f '{path}'"], timeout=15)
-
-    def pull(self, remote, local):
-        self.log(f"拉取 {remote} → {local}")
-        os.makedirs(os.path.dirname(local), exist_ok=True)
-        code, out = self.run_retry(["pull", remote, local], timeout=300, retries=3)
-        if code == 0 and os.path.isfile(local):
-            self.log(f"✓ 已保存：{local}（{os.path.getsize(local) / 1024:.0f} KB）")
-            return True
-        self.log(f"✗ 拉取失败：{out.strip().splitlines()[-1] if out.strip() else '无输出'}")
-        return False
-
-    # ---------- 导出 APK ----------
-    def apk_paths(self, pkg: str):
-        """查包的 APK 路径列表。split APK 会返回多个（base + config.xx）。"""
-        code, out = self.run_retry(
-            ["shell", "pm", "path", pkg], timeout=30, retries=2
-        )
-        paths = []
-        for line in out.splitlines():
-            line = line.strip()
-            if line.startswith("package:"):
-                p = line.split(":", 1)[1].strip()
-                if p:
-                    paths.append(p)
-        return paths
-
-    def pull_apk(self, pkg: str, dest_dir: str, progress=None):
-        """导出包的 APK 到电脑目录。返回 (成功与否, 保存路径列表 或 错误信息)。
-
-        split APK（base.apk + config.arm64_v8a.apk 等）会全部拉回，
-        命名为 {包名}_{文件原名}，放进 dest_dir。
-        """
-        if not self.serial:
-            return False, "尚未选择设备，请先点「重新检测」"
-        # 包名合法性校验（与 uninstall 同一套规则），防止拼接命令被注入
-        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+", pkg or ""):
-            return False, f"包名不合法：{pkg!r}"
-
-        paths = self.apk_paths(pkg)
-        if not paths:
-            return False, "查不到 APK 路径（包可能已卸载，或 pm path 无返回）"
-
-        os.makedirs(dest_dir, exist_ok=True)
-        saved = []
-        total = len(paths)
-        for i, remote in enumerate(paths, 1):
-            name = remote.rstrip("/").split("/")[-1] or "base.apk"
-            local = os.path.join(dest_dir, f"{pkg}_{name}")
-            if progress:
-                progress(i, total, name)
-            # 大 APK 拉取超时放宽到 600s；断链由 run_retry 自动重连重试
-            code, out = self.run_retry(
-                ["pull", remote, local], timeout=600, retries=3
-            )
-            if code == 0 and os.path.isfile(local):
-                size_kb = os.path.getsize(local) / 1024
-                self.log(f"✓ 已导出（{i}/{total}）：{local}（{size_kb:.0f} KB）")
-                saved.append(local)
-            else:
-                reason = out.strip().splitlines()[-1] if out.strip() else "无输出"
-                # 清掉半截文件，避免误用
-                try:
-                    if os.path.isfile(local):
-                        os.remove(local)
-                except OSError:
-                    pass
-                return False, f"拉取 {name} 失败：{reason}"
-
-        if progress:
-            progress(total, total, "完成")
-        return True, saved
-
-    def launch(self, component):
-        self.log(f"启动 {component} …")
-        code, out = self.run_retry(
-            ["shell", "am start -W -n " + component], timeout=60, retries=2
-        )
-        ok = "Status: ok" in out or "Warning" in out
-        if ok:
-            self.log("✓ 已启动")
-        else:
-            self.log(f"✗ 启动失败：{out.strip().splitlines()[-1] if out.strip() else '无输出'}")
-        return ok
-
-    # ---------- 自定义命令终端 ----------
-    @staticmethod
-    def _shield_install(cmd: str) -> str:
-        """车机 adbd 会掐掉含 "install" 子串的 shell 命令（返回 error: closed）。
-        终端里用户手打的 pm install 同样会踩，这里统一替换成 ins''tall。"""
-        return re.sub(r"install", "ins''tall", cmd)
-
-    def shell_cmd(self, cmd: str, timeout=120):
-        """在车机内执行一条 shell 命令。返回 (code, 输出)。"""
-        cmd = cmd.strip()
-        if not cmd:
-            return -1, "命令为空"
-        if not self.serial:
-            return -1, "尚未选择设备，请先点「重新检测」"
-        safe = self._shield_install(cmd)
-        return self.run_retry(["shell", safe], timeout=timeout, retries=2, label="命令")
-
-    def adb_cmd(self, cmd: str, timeout=120):
-        """执行 adb 自身的子命令（reconnect / version / forward …，面向设备时自动带 -s）。"""
-        cmd = cmd.strip()
-        if not cmd:
-            return -1, "命令为空"
-        if cmd.startswith("adb "):
-            cmd = cmd[4:].strip()
-        try:
-            args = shlex.split(cmd)
-        except ValueError as e:
-            return -1, f"命令解析失败：{e}"
-        if not args:
-            return -1, "命令为空"
-        # adb shell 后面的部分要原样交给设备端，不能先被 shlex 拆散再拼回去：
-        # 带空格的参数会被 adb 按空格重新拼接，引号就丢了
-        if args[0] == "shell":
-            rest = cmd[cmd.find("shell") + len("shell"):].strip()
-            return self.shell_cmd(rest, timeout=timeout)
-        # 只有面向设备的子命令才需要 -s；kill-server/start-server/devices 等带了会报错
-        global_cmds = {"kill-server", "start-server", "devices", "version",
-                       "help", "connect", "disconnect"}
-        if not self.serial or args[0] in global_cmds:
-            return self._spawn([self.adb] + args, timeout)
-        return self.run_retry(args, timeout=timeout, retries=2, label="命令")
-
-    # ---------- USB 链路稳定性 ----------
-    # 这台车机的 USB gadget 功能集默认是 "carplay_carlife,adb"。车上的 CarPlay/CarLife
-    # 探测服务会周期性重配 gadget（dmesg 里 USB_STATE=DISCONNECTED→CONNECTED→CONFIGURED
-    # 反复刷屏，carplay_cnt 递增），每次重配都会拆掉 adbd 的 FunctionFS 通道
-    # （adbd 日志 "UsbFfsConnection being destroyed"），adb 会话立刻断开。
-    # 典型现象：Windows 里 USB 硬件一直在，只有 adb 掉线。
-    # 把持久配置钉死成 "adb" 后不再被重配，链路稳定。
-    # 这台车（CS11 / DesaySV 平台）本身没有 CarPlay 功能，钉死没有副作用。
-    CARPLAY_CONFIG = "carplay_carlife,adb"
-    ADB_ONLY_CONFIG = "adb"
-
-    def usb_binding(self):
-        """读 USB 配置，判断是否存在被周期性重配导致 adb 掉线的风险。"""
-        code, out = self.run_retry(
-            ["shell", "getprop persist.vendor.usb.config; "
-                       "getprop persist.sys.usb.config; "
-                       "getprop sys.usb.config; getprop sys.usb.state"],
-            timeout=30, retries=2,
-        )
-        lines = [l.strip() for l in (out or "").splitlines()]
-        while len(lines) < 4:
-            lines.append("")
-        info = {
-            "persist_vendor": lines[0],
-            "persist_sys": lines[1],
-            "sys_config": lines[2],
-            "sys_state": lines[3],
-            "risky": False,
-            "reason": "",
-        }
-        persisted = f"{info['persist_vendor']} {info['persist_sys']}".lower()
-        if "carplay" in persisted or "carlife" in persisted:
-            info["risky"] = True
-            info["reason"] = ("USB 功能集含 carplay_carlife：车载探测服务会周期性重配 USB，"
-                              "每次重配都会拆掉 adbd 通道 → adb 掉线（USB 硬件仍在）")
-        elif info["persist_vendor"] != self.ADB_ONLY_CONFIG:
-            info["risky"] = True
-            info["reason"] = f"USB 持久配置不是 adb（当前 {info['persist_vendor'] or '空'}），可能被其他服务改写"
-        return info
-
-    def fix_usb_binding(self):
-        """把 USB 持久配置钉死为纯 adb，消除周期性重配导致的掉线。"""
-        self.log("正在修复 USB 链路配置（钉死为 adb）…")
-        self.run_retry(["shell", f"setprop persist.vendor.usb.config {self.ADB_ONLY_CONFIG}"],
-                       timeout=30, retries=2)
-        self.run_retry(["shell", f"setprop persist.sys.usb.config {self.ADB_ONLY_CONFIG}"],
-                       timeout=30, retries=2)
-        time.sleep(1)
-        info = self.usb_binding()
-        ok = (info["persist_vendor"] == self.ADB_ONLY_CONFIG
-              and info["persist_sys"] == self.ADB_ONLY_CONFIG)
-        if ok:
-            self.log("✓ USB 配置已钉死为 adb，链路重配已消除，adb 不再周期性掉线")
-        else:
-            self.log(f"✗ 配置未生效：persist.vendor.usb.config={info['persist_vendor'] or '空'}")
-        return ok, info
-
-    def restore_usb_binding(self):
-        """还原车机出厂 USB 配置 carplay_carlife,adb（排查其他问题时用）。"""
-        self.log("正在还原车机出厂 USB 配置（carplay_carlife,adb）…")
-        self.run_retry(["shell", f"setprop persist.vendor.usb.config {self.CARPLAY_CONFIG}"],
-                       timeout=30, retries=2)
-        self.run_retry(["shell", f"setprop persist.sys.usb.config {self.CARPLAY_CONFIG}"],
-                       timeout=30, retries=2)
-        time.sleep(1)
-        info = self.usb_binding()
-        ok = self.CARPLAY_CONFIG in info["persist_vendor"]
-        if ok:
-            self.log("✓ 已还原出厂配置；adb 可能重新开始周期性掉线")
-        else:
-            self.log(f"✗ 还原未生效：persist.vendor.usb.config={info['persist_vendor'] or '空'}")
-        return ok, info
-
-    def link_health(self):
-        """采集掉线证据：系统运行时长、adbd 启动点、内核里 USB 重配次数。"""
-        code, out = self.run_retry(
-            ["shell", "cat /proc/uptime; getprop ro.boottime.adbd; "
-                       "dmesg 2>/dev/null | grep -c 'USB_STATE=DISCONNECTED'; "
-                       "dmesg 2>/dev/null | grep -c 'USB_STATE=CONFIGURED'"],
-            timeout=40, retries=2,
-        )
-        lines = [l.strip() for l in (out or "").splitlines()]
-        while len(lines) < 4:
-            lines.append("")
-        try:
-            uptime = float(lines[0].split()[0])
-        except Exception:
-            uptime = 0.0
-        try:
-            adbd_boot = int(float(lines[1])) / 1e9      # ro.boottime.adbd 是纳秒
-        except Exception:
-            adbd_boot = 0.0
-        try:
-            disconnects = int(lines[2])
-        except Exception:
-            disconnects = -1
-        try:
-            configured = int(lines[3])
-        except Exception:
-            configured = -1
-        return {
-            "uptime": uptime,
-            "adbd_boot": adbd_boot,
-            "disconnects": disconnects,   # -1 = dmesg 读不到（普通 shell 受限）
-            "configured": configured,
-        }
-
-    def screenshot(self):
-        """截图并拉回本地 logs/，返回本地路径。"""
-        if not self.serial:
-            self.log("✗ 尚未选择设备，请先点「重新检测」")
-            return ""
-        remote = f"/data/local/tmp/shot_{int(time.time())}.png"
-        self.log("正在截图…")
-        self.run_retry(["shell", f"screencap -p {remote}"], timeout=60, retries=2)
-        ts = time.strftime("%Y%m%d_%H%M%S")
-        local = os.path.join(APP_DIR, "logs", f"car_shot_{ts}.png")
-        if self.pull(remote, local):
-            self.cleanup_remote(remote)
-            return local
-        return ""
-
-
 class App:
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root: tk.Tk, auto_boot: bool = True):
         self.root = root
-        self.logq: queue.Queue[str] = queue.Queue()
-        self._log_history = []
+        self.logq: queue.Queue = queue.Queue()
+        self._log_history = []          # [(时间, 文本)]，供主题重建回放
+        self._log_lock = threading.Lock()
+        self._ui_queue = queue.Queue()
         self.busy = False
+        self._task_seq = 0
+        self._active_task = 0
         self.apk_path = tk.StringVar()
         self.adb_path = tk.StringVar(value=find_adb())
         self.pkg_name = ""
         self.launch_component = ""
-        # 状态栏当前文字/颜色：主题热切换要重建界面，重建后靠这两项还原
+        self._apk_parsed_path = ""
+        self._apk_parse_seq = 0
+        self._apk_parse_loading = False
+        # 状态栏当前文字/颜色：主题热切换重建界面后靠这两项还原
         self._state_text, self._state_color = "检测中…", AMBER
         self.force_reinstall = tk.BooleanVar(value=True)
         self.aapt2 = find_aapt2()
         self.client = AdbClient(self.adb_path.get(), self.log, self.aapt2)
 
         self._build_ui()
-        self.root.after(120, self._drain_log)
-        # 设备选择可能弹选择框（Tk 组件必须主线程创建），不能再放子线程
-        self.root.after(200, self._boot)
+        self.adb_path.trace_add("write", self._on_adb_path_changed)
+        self._after_log_id = self.root.after(120, self._drain_log)
+        self._after_ui_id = self.root.after(30, self._drain_ui_calls)
+        self._after_boot_id = None
+        if auto_boot:
+            self._after_boot_id = self.root.after(200, self._boot)
         # 主题热切换：窗口获得焦点时检查系统深浅色，变了就重建界面
         self.root.bind("<FocusIn>", self._on_focus_check_theme)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close_root)
+
+    # ---------- 线程 / 任务 ----------
+    def ui_call(self, fn):
+        """后台线程向主线程投递 UI 回调；主线程由 _drain_ui_calls 消费。"""
+        self._ui_queue.put(fn)
+
+    def _drain_ui_calls(self):
+        try:
+            while True:
+                fn = self._ui_queue.get_nowait()
+                try:
+                    fn()
+                except tk.TclError:
+                    pass
+                except Exception as e:
+                    try:
+                        self.log(f"⚠ 界面回调异常：{e}")
+                    except Exception:
+                        pass
+        except queue.Empty:
+            pass
+        try:
+            self._after_ui_id = self.root.after(30, self._drain_ui_calls)
+        except tk.TclError:
+            pass
+
+    def start_task(self) -> int:
+        if self.busy:
+            return 0
+        self._task_seq += 1
+        self._active_task = self._task_seq
+        self._set_busy(True)
+        return self._active_task
+
+    def finish_task(self, token=None) -> bool:
+        if token is not None and token != self._active_task:
+            return False
+        self._active_task = 0
+        self._set_busy(False)
+        return True
+
+    def run_task(self, work, on_done=None, on_error=None, on_started=None) -> int:
+        """统一后台任务入口。
+
+        busy 只由任务结束回调释放，和窗口是否还活着解耦；回调统一回主线程。
+        窗口提前关闭时，deliver 仍会执行并释放 busy，窗口自身的 UI 更新在
+        回调里用 _alive() 判断后跳过。
+        """
+        token = self.start_task()
+        if not token:
+            err = RuntimeError("已有后台任务进行中")
+            if on_error:
+                on_error(err)
+            else:
+                self.log(f"⚠ {err}")
+            return 0
+        if on_started:
+            try:
+                on_started(token)
+            except Exception as e:
+                self.finish_task(token)
+                if on_error:
+                    on_error(e)
+                else:
+                    self.log(f"✗ {e}")
+                return 0
+
+        def runner():
+            try:
+                result = work()
+                err = None
+            except Exception as e:
+                result, err = None, e
+
+            def deliver():
+                self.finish_task(token)
+                if err is not None:
+                    if on_error:
+                        on_error(err)
+                    else:
+                        self.log(f"✗ {err}")
+                elif on_done:
+                    on_done(result)
+
+            self.ui_call(deliver)
+
+        threading.Thread(target=runner, daemon=True).start()
+        return token
+
+    def _cancel_scheduled(self):
+        for attr in ("_after_log_id", "_after_ui_id", "_after_boot_id"):
+            after_id = getattr(self, attr, None)
+            if after_id is not None:
+                try:
+                    self.root.after_cancel(after_id)
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
+
+    def shutdown(self):
+        win = getattr(self, "_win_apps", None)
+        cancel = getattr(win, "_cancel_event", None)
+        if cancel is not None:
+            cancel.set()
+        self._cancel_scheduled()
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
+
+    def _on_close_root(self):
+        if self.busy and not messagebox.askyesno(
+            APP_TITLE, "后台任务仍在进行，确定退出？"
+        ):
+            return
+        self.shutdown()
+
+    def _on_adb_path_changed(self, *_args):
+        if not hasattr(self, "client"):
+            return
+        path = self.adb_path.get().strip() or "adb"
+        if self.client.adb != path:
+            self.client.adb = path
+        if hasattr(self, "lbl_adb_footer"):
+            try:
+                self.lbl_adb_footer.configure(text=f"adb: {path}")
+            except tk.TclError:
+                pass
 
     # ---------- UI ----------
-    def _build_ui(self):
+    def _build_ui(self, reset_geometry=True):
         r = self.root
         r.title(APP_TITLE)
         r.configure(bg=BG)
-        r.geometry("760x660")
-        r.minsize(680, 540)
+        if reset_geometry:
+            r.geometry("760x660")
+            r.minsize(680, 540)
 
         style = ttk.Style()
         try:
@@ -1059,7 +399,8 @@ class App:
         top.pack(fill="x", padx=16, pady=(14, 6))
         tk.Label(top, text="领克车机 ADB 工具", bg=BG, fg=FG,
                  font=("Microsoft YaHei UI", 16, "bold")).pack(side="left")
-        self.lbl_state = tk.Label(top, text="● 检测中…", bg=BG, fg=AMBER,
+        self.lbl_state = tk.Label(top, text=f"● {self._state_text}", bg=BG,
+                                  fg=self._state_color,
                                   font=("Microsoft YaHei UI", 10, "bold"))
         self.lbl_state.pack(side="right")
 
@@ -1081,10 +422,14 @@ class App:
         row2.pack(fill="x", padx=12, pady=(4, 6))
         tk.Label(row2, text="adb", bg=PANEL, fg=FG_DIM,
                  font=("Microsoft YaHei UI", 9)).pack(side="left")
-        tk.Entry(row2, textvariable=self.adb_path, bg=PANEL2, fg=FG,
-                 insertbackground=FG, relief="flat",
-                 font=("Consolas", 9)).pack(side="left", fill="x", expand=True, padx=8)
-        make_button(row2, "浏览", self.on_pick_adb).pack(side="right")
+        self.ent_adb = tk.Entry(
+            row2, textvariable=self.adb_path, bg=PANEL2, fg=FG,
+            insertbackground=FG, relief="flat", disabledbackground=PANEL2,
+            disabledforeground=FG_DIM, font=("Consolas", 9),
+        )
+        self.ent_adb.pack(side="left", fill="x", expand=True, padx=8)
+        self.btn_pick_adb = make_button(row2, "浏览", self.on_pick_adb)
+        self.btn_pick_adb.pack(side="right")
 
         # APK 面板（内嵌）
         apk = flat_panel(r)
@@ -1093,17 +438,22 @@ class App:
         row3.pack(fill="x", padx=12, pady=(8, 2))
         tk.Label(row3, text="APK", bg=PANEL, fg=FG_DIM,
                  font=("Microsoft YaHei UI", 9)).pack(side="left")
-        tk.Entry(row3, textvariable=self.apk_path, bg=PANEL2, fg=FG,
-                 insertbackground=FG, relief="flat",
-                 font=("Consolas", 9)).pack(side="left", fill="x", expand=True, padx=8)
-        make_button(row3, "浏览…", self.on_pick_apk).pack(side="right")
+        self.ent_apk = tk.Entry(
+            row3, textvariable=self.apk_path, bg=PANEL2, fg=FG,
+            insertbackground=FG, relief="flat", disabledbackground=PANEL2,
+            disabledforeground=FG_DIM, font=("Consolas", 9),
+        )
+        self.ent_apk.pack(side="left", fill="x", expand=True, padx=8)
+        self.ent_apk.bind("<FocusOut>", self._on_apk_entry_commit)
+        self.ent_apk.bind("<Return>", self._on_apk_entry_commit)
+        self.btn_pick_apk = make_button(row3, "浏览…", self.on_pick_apk)
+        self.btn_pick_apk.pack(side="right")
 
         row4 = tk.Frame(apk, bg=PANEL)
         row4.pack(fill="x", padx=12, pady=(8, 4))
         self.btn_upload = make_button(row4, "① 上传并安装", self.on_upload_install, accent=True)
         self.btn_upload.pack(side="left")
         self.btn_launch = make_button(row4, "② 启动应用", self.on_launch)
-        set_enabled(self.btn_launch, False)
         self.btn_launch.pack(side="left", padx=8)
         self.btn_logcat = make_button(row4, "③ 抓日志", self.on_logcat)
         self.btn_logcat.pack(side="right")
@@ -1123,12 +473,14 @@ class App:
 
         row5 = tk.Frame(apk, bg=PANEL)
         row5.pack(fill="x", padx=12, pady=(0, 4))
-        tk.Checkbutton(
+        self.chk_force = tk.Checkbutton(
             row5, text="签名冲突时自动卸载旧版再装（重签名包常见）",
             variable=self.force_reinstall, bg=PANEL, fg=FG_DIM,
             selectcolor=PANEL2, activebackground=PANEL, activeforeground=FG,
             highlightthickness=0, font=("Microsoft YaHei UI", 9),
-        ).pack(side="left")
+            disabledforeground=FG_DIM,
+        )
+        self.chk_force.pack(side="left")
 
         self.pb = ttk.Progressbar(apk, mode="indeterminate")
         self.pb.pack(fill="x", padx=12, pady=(2, 6))
@@ -1138,8 +490,11 @@ class App:
         # 排在 expand 控件之后的 widget 在窗口不够高时会被压成 0 高度（按钮直接看不见）。
         foot = tk.Frame(r, bg=BG)
         foot.pack(side="bottom", fill="x", padx=16, pady=(0, 8))
-        tk.Label(foot, text=f"adb: {self.adb_path.get()}", bg=BG, fg=FG_DIM,
-                 font=("Consolas", 8), anchor="w").pack(side="left")
+        self.lbl_adb_footer = tk.Label(
+            foot, text=f"adb: {self.adb_path.get()}", bg=BG, fg=FG_DIM,
+            font=("Consolas", 8), anchor="w",
+        )
+        self.lbl_adb_footer.pack(side="left")
         self.btn_donate = make_button(foot, "赞赏", self.on_donate)
         self.btn_donate.pack(side="right")
         self.btn_feedback = make_button(foot, "反馈", self.on_feedback)
@@ -1157,34 +512,58 @@ class App:
         self.logbox.pack(fill="both", expand=True, padx=12, pady=(2, 12))
         for tag, color in (("ok", ACCENT), ("err", RED), ("warn", AMBER)):
             self.logbox.tag_config(tag, foreground=color)
+        self._sync_controls()
 
 
     # ---------- 日志 ----------
     def log(self, msg: str):
-        self._log_history.append(msg)
-        if len(self._log_history) > 500:
-            self._log_history = self._log_history[-500:]
-        self.logq.put(msg)
+        entry = (time.strftime("%H:%M:%S"), msg)
+        with self._log_lock:
+            self._log_history.append(entry)
+            if len(self._log_history) > 500:
+                self._log_history = self._log_history[-500:]
+            self.logq.put(entry)
+
+    @staticmethod
+    def _log_tag(msg: str) -> str:
+        if msg.startswith("✓"):
+            return "ok"
+        if msg.startswith("✗"):
+            return "err"
+        if msg.startswith("⚠"):
+            return "warn"
+        return ""
+
+    def _insert_log_line(self, entry):
+        ts, msg = entry
+        try:
+            self.logbox.configure(state="normal")
+            self.logbox.insert("end", f"[{ts}] {msg}\n", self._log_tag(msg))
+            self.logbox.see("end")
+            self.logbox.configure(state="disabled")
+        except tk.TclError:
+            pass
+
+    def _render_log_history(self, history):
+        try:
+            self.logbox.configure(state="normal")
+            self.logbox.delete("1.0", "end")
+            self.logbox.configure(state="disabled")
+        except tk.TclError:
+            return
+        for entry in history:
+            self._insert_log_line(entry)
 
     def _drain_log(self):
         try:
             while True:
-                msg = self.logq.get_nowait()
-                self.logbox.configure(state="normal")
-                tag = ""
-                if msg.startswith("✓"):
-                    tag = "ok"
-                elif msg.startswith("✗"):
-                    tag = "err"
-                elif msg.startswith("⚠"):
-                    tag = "warn"
-                ts = time.strftime("%H:%M:%S")
-                self.logbox.insert("end", f"[{ts}] {msg}\n", tag)
-                self.logbox.see("end")
-                self.logbox.configure(state="disabled")
+                self._insert_log_line(self.logq.get_nowait())
         except queue.Empty:
             pass
-        self.root.after(120, self._drain_log)
+        try:
+            self._after_log_id = self.root.after(120, self._drain_log)
+        except tk.TclError:
+            pass
 
     def _set_state(self, text, color):
         # 先落盘再画：主题热切换重建界面后要用它还原状态栏（原先只 configure
@@ -1197,18 +576,56 @@ class App:
 
     def _set_busy(self, busy: bool):
         self.busy = busy
-        set_enabled(self.btn_upload, not busy)
+        self._sync_controls()
+        if busy:
+            try:
+                self.pb.start(12)
+            except tk.TclError:
+                pass
+        else:
+            try:
+                self.pb.stop()
+            except tk.TclError:
+                pass
+
+    def _sync_controls(self):
+        if not hasattr(self, "btn_upload"):
+            return
+        busy = self.busy
+        parsing = self._apk_parse_loading
+        set_enabled(self.btn_upload, (not busy) and (not parsing))
         set_enabled(self.btn_logcat, not busy)
         set_enabled(self.btn_openlog, not busy)
         set_enabled(self.btn_apps, not busy)
         set_enabled(self.btn_shell, not busy)
         set_enabled(self.btn_link, not busy)
-        # 启动按钮有前置条件：有入口才可用（卸载在应用列表窗口里）
-        set_enabled(self.btn_launch, (not busy) and bool(self.launch_component))
-        if busy:
-            self.pb.start(12)
-        else:
-            self.pb.stop()
+        set_enabled(self.btn_pick_adb, not busy)
+        set_enabled(self.btn_pick_apk, not busy)
+        # 启动按钮需要：当前空闲 + 有解析入口 + 已连接设备
+        set_enabled(
+            self.btn_launch,
+            (not busy) and bool(self.launch_component)
+            and bool(getattr(self.client, "serial", None)),
+        )
+        entry_state = "disabled" if busy else "normal"
+        for entry in (self.ent_adb, self.ent_apk):
+            try:
+                entry.configure(state=entry_state)
+            except tk.TclError:
+                pass
+        try:
+            self.chk_force.configure(state=entry_state)
+        except tk.TclError:
+            pass
+
+    def _clear_connection_state(self):
+        self.client.serial = None
+        self.client.model = ""
+        try:
+            self.lbl_dev.configure(text="—")
+        except (AttributeError, tk.TclError):
+            pass
+        self._sync_controls()
 
     # ---------- 设备选择与连接 ----------
     def _on_focus_check_theme(self, _event=None):
@@ -1218,19 +635,40 @@ class App:
         dark = detect_dark_mode()
         if dark == IS_DARK:
             return
+        old_theme = THEMES["dark" if IS_DARK else "light"]
         set_theme_globals(dark)
         IS_DARK = dark
-        state_text = getattr(self, "_state_text", "已连接")
-        state_color = getattr(self, "_state_color", ACCENT)
-        history = list(self._log_history)
-        for w in self.root.winfo_children():
+        new_theme = THEMES["dark" if dark else "light"]
+        mapping = {
+            str(old_theme[k]).lower(): new_theme[k]
+            for k in old_theme if k in new_theme
+        }
+        geometry = self.root.geometry()
+        for w in list(self.root.winfo_children()):
+            if isinstance(w, tk.Toplevel):
+                continue
             w.destroy()
-        self._build_ui()
+        self._build_ui(reset_geometry=False)
+        self.root.geometry(geometry)
         apply_window_icon(self.root)
-        for msg in history:
-            self.log(msg)
+        for w in list(self.root.winfo_children()):
+            if not isinstance(w, tk.Toplevel):
+                continue
+            recolor_widget_tree(w, mapping)
+            apply_theme = getattr(w, "apply_theme", None)
+            if callable(apply_theme):
+                apply_theme()
+        with self._log_lock:
+            history = list(self._log_history)
+            while True:
+                try:
+                    self.logq.get_nowait()
+                except queue.Empty:
+                    break
         self._set_busy(self.busy)
-        self._set_state(state_text, state_color)
+        self._render_log_history(history)
+        self._set_state(self._state_text, self._state_color)
+        self._sync_controls()
 
     def _select_device(self):
         """设备选择规则：唯一领克车机 → 直连；非车机或多设备 → 弹窗让用户选。
@@ -1238,16 +676,16 @@ class App:
         探测放后台线程：每台设备要跑一次 getprop（宁可等 20s 也不能冻界面），
         只有「弹选择框」这一步必须回主线程做。
         """
-        self.client.adb = self.adb_path.get()
-        self._set_busy(True)
+        if self.busy:
+            return
+        self._clear_connection_state()
+        self.client.adb = self.adb_path.get().strip() or "adb"
         self._set_state("检测中…", AMBER)
-        threading.Thread(target=self._detect_worker, daemon=True).start()
-
-    def _detect_worker(self):
-        try:
-            self._detect_worker_inner()
-        except Exception as e:      # 任何意外都要解 busy，否则界面永久卡在"检测中"
-            self.root.after(0, lambda: self._detect_failed(f"检测失败：{e}"))
+        self.run_task(
+            self._detect_worker_inner,
+            on_done=self._detect_done,
+            on_error=lambda e: self._detect_failed(f"检测失败：{e}"),
+        )
 
     def _detect_worker_inner(self):
         client = self.client
@@ -1259,8 +697,7 @@ class App:
             if ok:
                 online = [s for s, st in client.list_devices() if st == "device"]
             if not online:
-                self.root.after(0, lambda: self._detect_failed(info))
-                return
+                raise RuntimeError(info)
 
         infos = []
         for s in online:
@@ -1268,11 +705,10 @@ class App:
             tag = "领克车机" if is_lynk else (
                 "本机模拟器（非USB设备）" if s.startswith("emulator-") else "非领克设备")
             infos.append((s, model, is_lynk, tag))
-        self.root.after(0, lambda: self._detect_done(infos))
+        return infos
 
     def _detect_failed(self, info):
-        self._set_busy(False)
-        self.lbl_dev.configure(text="—")
+        self._clear_connection_state()
         self._set_state("未连接", RED)
         self.log(f"✗ {info}")
 
@@ -1288,12 +724,13 @@ class App:
         if dlg.chosen:
             self._connect(dlg.chosen, dlg.chosen_model)
         else:
-            self._set_busy(False)
-            self.lbl_dev.configure(text="—")
+            self._clear_connection_state()
             self._set_state("未选择设备", AMBER)
             self.log("⚠ 未选择设备")
 
     def _connect(self, serial, model):
+        if self.busy:
+            return
         self.client.serial = serial
         self.client.model = model
         self.lbl_dev.configure(text=f"{model}  ({serial})")
@@ -1301,48 +738,55 @@ class App:
 
         def work():
             dinfo = self.client.device_info()   # 又一次 adb 往返，照样放后台
+            if not dinfo:
+                raise RuntimeError("读取设备信息失败，请检查 USB 连接与授权")
+            return dinfo
 
-            def done():
-                self.lbl_dev.configure(text=f"{dinfo}  ({serial})")
-                self._set_state("已连接", ACCENT)
-                self.log(f"✓ 已连接：{dinfo}（序列号 {serial}，{model}）")
-                self.log(f"adb: {self.adb_path.get()}")
-                if self.aapt2:
-                    self.log(f"aapt2: {self.aapt2}")
-                else:
-                    self.log("⚠ 未找到 aapt2，无法自动解析包名（启动按钮不可用，"
-                             "卸载仍可在应用列表里按包名操作）")
-                self._set_busy(False)
-                # 连上就查一次 USB 链路配置：车机默认带 carplay_carlife，
-                # CarPlay 探测会周期性重配 USB gadget 导致 adb 掉线
-                self._auto_check_link()
+        def done(dinfo):
+            self.lbl_dev.configure(text=f"{dinfo}  ({serial})")
+            self._set_state("已连接", ACCENT)
+            self.log(f"✓ 已连接：{dinfo}（序列号 {serial}，{model}）")
+            self.log(f"adb: {self.adb_path.get()}")
+            if self.aapt2:
+                self.log(f"aapt2: {self.aapt2}")
+            else:
+                self.log("⚠ 未找到 aapt2，包名需要手动确认（启动按钮不可用，"
+                         "卸载仍可在应用列表里按包名操作）")
+            # 连上就查一次 USB 链路配置：车机默认带 carplay_carlife，
+            # CarPlay 探测会周期性重配 USB gadget 导致 adb 掉线
+            self._auto_check_link()
 
-            self.root.after(0, done)
+        def failed(e):
+            self.log(f"✗ 连接失败：{e}")
+            self._clear_connection_state()
+            self._set_state("未连接", RED)
 
-        threading.Thread(target=work, daemon=True).start()
+        self.run_task(work, on_done=done, on_error=failed)
 
     def _auto_check_link(self):
         """连上就检查 USB 配置；发现会被周期性重配就直接自动修好，不打扰用户。"""
-        def work():
-            try:
-                info = self.client.usb_binding()
-            except Exception:
-                return
-            if not info["risky"]:
-                self.root.after(0, lambda: self._link_report(info, fixed=False))
-                return
-            # 有隐患：直接自动修复（这台车没有 CarPlay，钉死 adb 无副作用）
-            try:
-                ok, info2 = self.client.fix_usb_binding()
-            except Exception:
-                ok, info2 = False, info
-            self.root.after(0, lambda: self._link_report(info2, fixed=True, ok=ok, before=info))
+        if self.busy or not self.client.serial:
+            return
 
-        threading.Thread(target=work, daemon=True).start()
+        def work():
+            info = self.client.usb_binding()
+            if not info["risky"]:
+                return info, False, True, None
+            # 有隐患：直接自动修复（这台车没有 CarPlay，钉死 adb 无副作用）
+            ok, info2 = self.client.fix_usb_binding()
+            return info2, True, ok, info
+
+        def done(result):
+            info, fixed, ok, before = result
+            self._link_report(info, fixed=fixed, ok=ok, before=before)
+
+        self.run_task(
+            work,
+            on_done=done,
+            on_error=lambda e: self.log(f"⚠ USB 链路自动检查失败：{e}"),
+        )
 
     def _link_report(self, info, fixed=False, ok=False, before=None):
-        if self.busy:
-            return
         if fixed:
             if ok:
                 self.log("✓ USB 链路已自动修复：CarPlay/CarLife 不再抢占 USB，adb 掉线问题消除")
@@ -1371,81 +815,149 @@ class App:
         self._select_device()
 
     def on_pick_adb(self):
+        if self.busy:
+            return
         p = filedialog.askopenfilename(title="选择 adb.exe",
                                        filetypes=[("adb", "adb.exe"), ("所有文件", "*.*")])
         if p:
             self.adb_path.set(p)
             self.client.adb = p
+            self.log(f"adb 路径：{p}")
 
     def on_pick_apk(self):
+        if self.busy:
+            return
         p = filedialog.askopenfilename(title="选择 APK", filetypes=[("Android 安装包", "*.apk")])
         if not p:
             return
-        self.apk_path.set(p)
+        self._select_apk_path(p)
+
+    def _on_apk_entry_commit(self, _event=None):
+        if self.busy:
+            return
+        path = self.apk_path.get().strip()
+        if path and path != self._apk_parsed_path:
+            self._select_apk_path(path)
+
+    def _select_apk_path(self, path: str):
+        self.apk_path.set(path)
+        self._apk_parse_seq += 1
+        seq = self._apk_parse_seq
+        self._apk_parsed_path = path
+        self._apk_parse_loading = False
         self.pkg_name = ""
         self.launch_component = ""
-        set_enabled(self.btn_launch, False)
+        self._sync_controls()
+        if not os.path.isfile(path):
+            self.log(f"⚠ 文件不存在：{path}")
+            return
         if self.aapt2:
-            threading.Thread(target=self._parse_apk, args=(p,), daemon=True).start()
+            self._apk_parse_loading = True
+            self._sync_controls()
+            threading.Thread(
+                target=self._parse_apk, args=(path, seq), daemon=True
+            ).start()
         else:
-            self.log(f"已选择：{os.path.basename(p)}（无 aapt2，安装后需手动启动）")
+            self.log(f"已选择：{os.path.basename(path)}（无 aapt2，安装后需手动启动）")
 
-    def _parse_apk(self, path):
+    def _parse_apk(self, path, seq):
+        pkg, component, err = "", "", ""
         try:
-            p = subprocess.run([self.aapt2, "dump", "badging", path],
-                               capture_output=True, text=True,
-                               encoding="utf-8", errors="replace", timeout=30,
-                               creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-            out = p.stdout or ""
-            m = re.search(r"package: name='([^']+)'", out)
-            a = re.search(r"launchable-activity: name='([^']+)'", out)
-            if m:
-                self.pkg_name = m.group(1)
-            if a and m:
-                # badging 给的通常是全限定类名；am start 接受 pkg/全类名 或 pkg/.相对名
-                self.launch_component = f"{self.pkg_name}/{a.group(1)}"
-            self.log(f"包名：{self.pkg_name or '未知'}｜入口：{a.group(1) if a else '无'}")
+            pkg, component = parse_apk_metadata(self.aapt2, path)
+            if not pkg:
+                raise ValueError("未从 APK 解析到包名")
         except Exception as e:
-            self.log(f"⚠ 解析 APK 失败：{e}")
+            err = str(e)
+        self.ui_call(
+            lambda: self._on_apk_parsed(seq, path, pkg, component, err)
+        )
+
+    def _on_apk_parsed(self, seq, path, pkg, component, err):
+        if seq != self._apk_parse_seq or path != self._apk_parsed_path:
+            return          # 已被更新的一次选择取代
+        self._apk_parse_loading = False
+        if err:
+            self.pkg_name = ""
+            self.launch_component = ""
+            self.log(f"⚠ 解析 APK 失败：{err}")
+        else:
+            self.pkg_name = pkg
+            self.launch_component = component
+            entry = component.split("/", 1)[1] if component else "无"
+            self.log(f"包名：{pkg}｜入口：{entry}")
+        self._sync_controls()
+
+    def _update_upload_progress(self, pct):
+        try:
+            self.pb.configure(value=pct)
+        except tk.TclError:
+            pass
+
+    def _finish_upload_ui(self):
+        try:
+            self.pb.configure(mode="indeterminate", value=0)
+        except tk.TclError:
+            pass
 
     def on_upload_install(self):
         if self.busy:
             return
-        path = self.apk_path.get()
+        path = self.apk_path.get().strip()
         if not path or not os.path.isfile(path):
             messagebox.showwarning(APP_TITLE, "请先选择一个 APK 文件")
             return
-        self._set_busy(True)
+        if self._apk_parse_loading:
+            messagebox.showinfo(APP_TITLE, "APK 正在解析，请稍候再点上传")
+            return
+        if self.aapt2 and self._apk_parsed_path != path:
+            self._select_apk_path(path)
+            messagebox.showinfo(APP_TITLE, "正在解析 APK，解析完成后再点上传")
+            return
+
+        # 从点击这一刻起锁存所有与本次上传相关的状态，后台阶段只使用快照。
+        parsed_pkg = self.pkg_name if self._apk_parsed_path == path else ""
+        force = self.force_reinstall.get()
 
         def progress(pct):
-            self.root.after(0, lambda: self.pb.configure(value=pct))
+            self.ui_call(lambda value=pct: self._update_upload_progress(value))
+
+        def started(_token):
+            try:
+                self.pb.stop()
+                self.pb.configure(mode="determinate", maximum=100, value=0)
+            except tk.TclError:
+                pass
 
         def work():
-            try:
-                if not self.client.serial:
-                    self.log("✗ 尚未选择设备，请先点「重新检测」")
-                    return
-                self.root.after(0, lambda: self.pb.configure(
-                    mode="determinate", maximum=100, value=0))
-                if not self.client.push(path, progress=progress):
-                    return   # push() 内部已记录失败原因、清理残留
-                # 勾选「覆盖安装」才允许在签名冲突时自动卸旧版；不勾就是纯 -r 覆盖
-                pkg = self.pkg_name if self.force_reinstall.get() else ""
-                ok, _ = self.client.install(pkg)
-                if ok:
-                    self.log(f"提示：应用已安装{f'（{self.pkg_name}）' if self.pkg_name else ''}")
-            finally:
-                def restore():
-                    self.pb.configure(mode="indeterminate", value=0)
-                    self._set_busy(False)
-                self.root.after(0, restore)
+            if not self.client.serial:
+                raise RuntimeError("尚未选择设备，请先点「重新检测」")
+            if not self.client.push(path, progress=progress):
+                return False   # push() 内部已记录失败原因、清理残留
+            # 勾选「签名冲突自动卸载」才允许在签名冲突时自动卸旧版
+            pkg = parsed_pkg if force else ""
+            ok, _ = self.client.install(pkg)
+            if ok:
+                if parsed_pkg:
+                    self.client.invalidate_label(parsed_pkg)
+                self.client.cleanup_remote(REMOTE_APK)
+                self.log(
+                    f"提示：应用已安装{f'（{parsed_pkg}）' if parsed_pkg else ''}"
+                )
+            return ok
 
-        threading.Thread(target=work, daemon=True).start()
+        def done(_ok):
+            self._finish_upload_ui()
+
+        def failed(e):
+            self.log(f"✗ 上传/安装失败：{e}")
+            self._finish_upload_ui()
+
+        self.run_task(work, on_done=done, on_error=failed, on_started=started)
 
     def on_apps(self):
         if self.busy:
             return
-        AppListWindow(self)
+        self._open_single("_win_apps", AppListWindow)
 
     def on_shell(self):
         if self.busy:
@@ -1455,23 +967,35 @@ class App:
     def on_logcat(self):
         if self.busy:
             return
-        self._set_busy(True)
 
         def work():
+            if not self.client.serial:
+                return False, "尚未选择设备，请先点「重新检测」"
+            remote = self.client.logcat()
+            if not remote:
+                return False, "抓取日志失败（详见上方日志）"
             try:
-                if not self.client.serial:
-                    self.log("✗ 尚未选择设备，请先点「重新检测」")
-                    return
-                remote = self.client.logcat()
-                ts = time.strftime("%Y%m%d_%H%M%S")
+                ts = (time.strftime("%Y%m%d_%H%M%S")
+                      + f"_{time.time_ns() // 1_000_000 % 1000:03d}")
                 # 保存到程序目录下的 logs/，不依赖任何特定盘符
                 local = os.path.join(APP_DIR, "logs", f"car_logcat_{ts}.txt")
                 if self.client.pull(remote, local):
-                    self.client.cleanup_remote(remote)   # 拉成功才删设备端临时文件
+                    return True, local
+                return False, "日志拉取失败（详见上方日志）"
             finally:
-                self.root.after(0, lambda: self._set_busy(False))
+                self.client.cleanup_remote(remote)
 
-        threading.Thread(target=work, daemon=True).start()
+        def done(result):
+            ok, info = result
+            if ok:
+                self.log(f"✓ 日志已保存：{info}")
+            else:
+                self.log(f"✗ {info}")
+
+        self.run_task(
+            work, on_done=done,
+            on_error=lambda e: self.log(f"✗ 抓取日志失败：{e}"),
+        )
 
     def on_openlog(self):
         path = os.path.join(APP_DIR, "logs")
@@ -1481,15 +1005,14 @@ class App:
     def on_launch(self):
         if self.busy or not self.launch_component:
             return
-        self._set_busy(True)
-
-        def work():
-            try:
-                self.client.launch(self.launch_component)
-            finally:
-                self.root.after(0, lambda: self._set_busy(False))
-
-        threading.Thread(target=work, daemon=True).start()
+        if not self.client.serial:
+            messagebox.showwarning(APP_TITLE, "请先连接车机")
+            return
+        component = self.launch_component
+        self.run_task(
+            lambda: self.client.launch(component),
+            on_error=lambda e: self.log(f"✗ 启动异常：{e}"),
+        )
 
     # ---------- 反馈 / 赞赏 ----------
     def _open_single(self, attr, factory):
@@ -1559,13 +1082,14 @@ class FeedbackWindow(tk.Toplevel):
 
     def __init__(self, app: App):
         super().__init__(app.root)
-        self.app = app
         self.title("反馈与联系")
         apply_window_icon(self)
         self.configure(bg=BG)
         self.geometry("580x400")
         self.resizable(False, False)
         self.transient(app.root)
+        self._restore_after = None
+        self.bind("<Destroy>", self._on_destroy, add="+")
 
         box = tk.Frame(self, bg=BG)
         box.pack(fill="both", expand=True, padx=18, pady=(16, 10))
@@ -1610,10 +1134,24 @@ class FeedbackWindow(tk.Toplevel):
         self.lbl_mail.configure(text=f"{FEEDBACK_EMAIL}  已复制")
 
         def restore():
+            self._restore_after = None
             if self._alive():
                 self.lbl_mail.configure(text=FEEDBACK_EMAIL)
 
-        self.after(1600, restore)
+        if self._restore_after is not None:
+            try:
+                self.after_cancel(self._restore_after)
+            except tk.TclError:
+                pass
+        self._restore_after = self.after(1600, restore)
+
+    def _on_destroy(self, event):
+        if event.widget is self and self._restore_after is not None:
+            try:
+                self.after_cancel(self._restore_after)
+            except tk.TclError:
+                pass
+            self._restore_after = None
 
     def open_mail(self):
         from urllib.parse import quote
@@ -1634,7 +1172,6 @@ class DonateWindow(tk.Toplevel):
 
     def __init__(self, app: App):
         super().__init__(app.root)
-        self.app = app
         self.title("赞赏")
         apply_window_icon(self)
         self.configure(bg=BG)
@@ -1683,6 +1220,8 @@ class AppListWindow(tk.Toplevel):
         self.all_rows = []
         self.loading = False
         self._closed = False
+        self._cancel_event = threading.Event()
+        self._filter_after = None
         self.pkg_var = tk.StringVar()
         self.search_var = tk.StringVar()
         self.include_system = tk.BooleanVar(value=False)
@@ -1696,10 +1235,10 @@ class AppListWindow(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self._close)
 
         self._build()
-        self.search_var.trace_add("write", lambda *_: self._apply_filter())
-        self.after(100, self.refresh)
+        self.search_var.trace_add("write", self._schedule_filter)
+        self._auto_refresh_id = self.after(100, self.refresh)
 
-    def _build(self):
+    def _configure_tree_style(self):
         style = ttk.Style(self)
         style.configure(
             "App.Treeview",
@@ -1720,6 +1259,12 @@ class AppListWindow(tk.Toplevel):
             background=[("selected", "#2E4A56")],
             foreground=[("selected", FG)],
         )
+
+    def apply_theme(self):
+        self._configure_tree_style()
+
+    def _build(self):
+        self._configure_tree_style()
 
         top = tk.Frame(self, bg=BG)
         top.pack(fill="x", padx=16, pady=(14, 6))
@@ -1746,12 +1291,14 @@ class AppListWindow(tk.Toplevel):
 
         self.btn_refresh = make_button(tools, "刷新列表", self.refresh)
         self.btn_refresh.pack(side="left", padx=8)
-        tk.Checkbutton(
+        self.chk_system = tk.Checkbutton(
             tools, text="包含系统应用（较慢）", variable=self.include_system,
             command=self.refresh, bg=PANEL, fg=FG_DIM, selectcolor=PANEL2,
             activebackground=PANEL, activeforeground=FG,
             highlightthickness=0, font=("Microsoft YaHei UI", 9),
-        ).pack(side="left", padx=(0, 12))
+            disabledforeground=FG_DIM,
+        )
+        self.chk_system.pack(side="left", padx=(0, 12))
 
         tree_box = tk.Frame(self, bg=PANEL)
         tree_box.pack(fill="both", expand=True, padx=16, pady=6)
@@ -1813,46 +1360,55 @@ class AppListWindow(tk.Toplevel):
             self.status.configure(text="主窗口有操作进行中，请稍后再试")
             return
         self.loading = True
-        self.app._set_busy(True)   # 与主窗口互斥，避免并发共用 AdbClient
+        self._cancel_event = threading.Event()
+        cancel = self._cancel_event
         set_enabled(self.btn_refresh, False)
+        try:
+            self.chk_system.configure(state="disabled")
+        except tk.TclError:
+            pass
         self.status.configure(text="正在读取应用列表…")
         for item in self.tree.get_children():
             self.tree.delete(item)
 
         include = self.include_system.get()
-        threading.Thread(target=self._load_worker, args=(include,), daemon=True).start()
-
-    def _load_worker(self, include_system: bool):
-        rows = []
-        error = None
-        try:
-            rows = self.app.client.list_apps(
-                include_system=include_system,
+        token = self.app.run_task(
+            lambda: self.app.client.list_apps(
+                include_system=include,
                 progress=self._progress,
-            )
-        except Exception as e:
-            error = e
-        if not self._closed:
-            self.after(0, lambda: self._load_done(rows, error))
+                cancel_event=cancel,
+            ),
+            on_done=lambda rows: self._load_done(rows, None),
+            on_error=lambda e: self._load_done(None, e),
+        )
+        if not token:
+            self.loading = False
+            set_enabled(self.btn_refresh, True)
+            try:
+                self.chk_system.configure(state="normal")
+            except tk.TclError:
+                pass
 
     def _progress(self, index: int, total: int, pkg: str):
         if self._closed:
             return
+        self.app.ui_call(
+            lambda: self._show_progress(index, total, pkg)
+        )
 
-        def upd():
-            if self._alive():      # 窗口可能已在读取过程中被关掉
-                self.status.configure(text=f"正在读取 {index}/{total}：{pkg}")
-
-        self.after(0, upd)
+    def _show_progress(self, index, total, pkg):
+        if self._alive() and self.loading:
+            self.status.configure(text=f"正在读取 {index}/{total}：{pkg}")
 
     def _load_done(self, rows, error):
-        # 先释放主窗口互斥（即使窗口已关闭也要释放，否则主界面按钮永久禁用）
-        if self.loading:
-            self.loading = False
-            self.app._set_busy(False)
+        self.loading = False
         if not self._alive():
             return
         set_enabled(self.btn_refresh, True)
+        try:
+            self.chk_system.configure(state="normal")
+        except tk.TclError:
+            pass
         if error is not None:
             self.status.configure(text=f"读取失败：{error}")
             return
@@ -1860,7 +1416,24 @@ class AppListWindow(tk.Toplevel):
         self._apply_filter()
         self.status.configure(text=f"共 {len(rows)} 个应用")
 
+    def _schedule_filter(self, *_args):
+        if self._closed:
+            return
+        if self._filter_after is not None:
+            try:
+                self.after_cancel(self._filter_after)
+            except tk.TclError:
+                pass
+        self._filter_after = self.after(180, self._run_scheduled_filter)
+
+    def _run_scheduled_filter(self):
+        self._filter_after = None
+        if self._alive():
+            self._apply_filter()
+
     def _apply_filter(self):
+        if not self._alive():
+            return
         query = self.search_var.get().strip().lower()
         for item in self.tree.get_children():
             self.tree.delete(item)
@@ -1903,37 +1476,40 @@ class AppListWindow(tk.Toplevel):
         if not pkg:
             messagebox.showwarning(APP_TITLE, "请先选择应用，或输入包名")
             return
-        if self.app.busy:
+        if self.loading or self.app.busy:
             self.status.configure(text="主窗口有操作进行中，请稍后再试")
             return
         target = f"{self.app.client.serial}（{self.app.client.model or '未知型号'}）"
         if not messagebox.askyesno(APP_TITLE, f"确认卸载 {pkg}？\n\n目标设备：{target}"):
             return
-        self.app._set_busy(True)   # 与主窗口互斥
         set_enabled(self.btn_uninstall, False)
         set_enabled(self.btn_export, False)
         self.status.configure(text=f"正在卸载 {pkg}…")
-        threading.Thread(
-            target=self._uninstall_worker, args=(pkg,), daemon=True
-        ).start()
-
-    def _uninstall_worker(self, pkg: str):
-        ok = self.app.client.uninstall(pkg)
-        if not self._closed:
-            self.after(0, lambda: self._uninstall_done(pkg, ok))
+        self.app.run_task(
+            lambda: self.app.client.uninstall(pkg),
+            on_done=lambda ok: self._uninstall_done(pkg, ok),
+            on_error=lambda e: self._uninstall_error(pkg, e),
+        )
 
     def _uninstall_done(self, pkg: str, ok: bool):
-        self.app._set_busy(False)   # 无论窗口是否还在都要释放主窗口互斥
         if not self._alive():
             return
         set_enabled(self.btn_uninstall, True)
         set_enabled(self.btn_export, True)
         if ok:
-            self.app.client.label_cache.pop(pkg, None)
+            self.app.client.invalidate_label(pkg)
             self.status.configure(text=f"已卸载 {pkg}")
             self.refresh()
         else:
             self.status.configure(text=f"卸载失败：{pkg}（详见主日志）")
+
+    def _uninstall_error(self, pkg: str, err):
+        if not self._alive():
+            return
+        set_enabled(self.btn_uninstall, True)
+        set_enabled(self.btn_export, True)
+        self.status.configure(text=f"卸载失败：{pkg}（{err}）")
+        self.app.log(f"✗ 卸载失败：{pkg}：{err}")
 
     # ---------- 导出 APK ----------
     def export_apk(self):
@@ -1947,36 +1523,29 @@ class AppListWindow(tk.Toplevel):
         dest = filedialog.askdirectory(title=f"选择导出目录（{pkg}）")
         if not dest:
             return
-        self.app._set_busy(True)
         set_enabled(self.btn_export, False)
         set_enabled(self.btn_uninstall, False)
         self.status.configure(text=f"正在导出 {pkg} …")
-        threading.Thread(
-            target=self._export_worker, args=(pkg, dest), daemon=True
-        ).start()
+        self.app.run_task(
+            lambda: self.app.client.pull_apk(
+                pkg, dest, progress=self._export_progress
+            ),
+            on_done=lambda result: self._export_done(pkg, dest, *result),
+            on_error=lambda e: self._export_error(pkg, e),
+        )
 
     def _export_progress(self, i, total, name):
         if self._closed:
             return
+        self.app.ui_call(
+            lambda: self._show_export_progress(i, total, name)
+        )
 
-        def upd():
-            if self._alive():
-                self.status.configure(text=f"正在导出 {i}/{total}：{name}")
-
-        self.after(0, upd)
-
-    def _export_worker(self, pkg: str, dest: str):
-        try:
-            ok, result = self.app.client.pull_apk(
-                pkg, dest, progress=self._export_progress
-            )
-        except Exception as e:
-            ok, result = False, f"导出异常：{e}"
-        if not self._closed:
-            self.after(0, lambda: self._export_done(pkg, dest, ok, result))
+    def _show_export_progress(self, i, total, name):
+        if self._alive():
+            self.status.configure(text=f"正在导出 {i}/{total}：{name}")
 
     def _export_done(self, pkg: str, dest: str, ok: bool, result):
-        self.app._set_busy(False)   # 无论窗口是否还在都要释放主窗口互斥
         if not self._alive():
             return
         set_enabled(self.btn_export, True)
@@ -1995,6 +1564,14 @@ class AppListWindow(tk.Toplevel):
             self.status.configure(text=f"导出失败：{result}")
             self.app.log(f"✗ 导出失败：{pkg}：{result}")
 
+    def _export_error(self, pkg: str, err):
+        if not self._alive():
+            return
+        set_enabled(self.btn_export, True)
+        set_enabled(self.btn_uninstall, True)
+        self.status.configure(text=f"导出失败：{err}")
+        self.app.log(f"✗ 导出失败：{pkg}：{err}")
+
     def _alive(self) -> bool:
         if self._closed:
             return False
@@ -2005,9 +1582,19 @@ class AppListWindow(tk.Toplevel):
 
     def _close(self):
         self._closed = True
-        if self.loading:
-            self.loading = False
-            self.app._set_busy(False)
+        self._cancel_event.set()
+        if self._auto_refresh_id is not None:
+            try:
+                self.after_cancel(self._auto_refresh_id)
+            except tk.TclError:
+                pass
+            self._auto_refresh_id = None
+        if self._filter_after is not None:
+            try:
+                self.after_cancel(self._filter_after)
+            except tk.TclError:
+                pass
+            self._filter_after = None
         self.destroy()
 
 
@@ -2118,33 +1705,39 @@ class LinkDiagWindow(tk.Toplevel):
     def refresh(self):
         if self.running:
             return
+        if self._closed:
+            return
         if self.app.busy:
             self.lbl_state.configure(text="主窗口有操作进行中")
             return
         self.running = True
-        self.lbl_state.configure(text="检查中…")
+        self.lbl_state.configure(text="检查中…", fg=AMBER)
         set_enabled(self.btn_refresh, False)
+        set_enabled(self.btn_fix, False)
+        set_enabled(self.btn_restore, False)
 
         def work():
-            try:
-                info = self.app.client.usb_binding()
-                health = self.app.client.link_health()
-            except Exception as e:
-                info, health = None, {"error": str(e)}
-            if self._alive():
-                self.after(0, lambda: self._done(info, health))
+            info = self.app.client.usb_binding()
+            health = self.app.client.link_health()
+            return info, health
 
-        threading.Thread(target=work, daemon=True).start()
+        self.app.run_task(
+            work,
+            on_done=lambda result: self._done(result[0], result[1]),
+            on_error=lambda e: self._done(None, {"error": str(e)}),
+        )
 
     def _done(self, info, health):
         self.running = False
         if not self._alive():
             return
         set_enabled(self.btn_refresh, True)
+        set_enabled(self.btn_fix, True)
+        set_enabled(self.btn_restore, True)
         self._clear()
 
         if info is None:
-            self.lbl_state.configure(text="检查失败")
+            self.lbl_state.configure(text="检查失败", fg=RED)
             self.lbl_verdict.configure(text="✗ 读取失败", fg=RED)
             self.lbl_reason.configure(text=str(health.get("error", "")))
             return
@@ -2152,11 +1745,11 @@ class LinkDiagWindow(tk.Toplevel):
         if info["risky"]:
             self.lbl_verdict.configure(text="⚠ 存在 adb 掉线隐患", fg=AMBER)
             self.lbl_reason.configure(text=info["reason"])
-            self.lbl_state.configure(text="需要修复")
+            self.lbl_state.configure(text="需要修复", fg=AMBER)
         else:
             self.lbl_verdict.configure(text="✓ 链路配置正常", fg=ACCENT)
             self.lbl_reason.configure(text="USB 功能集为纯 adb，不会被 CarPlay 探测重配")
-            self.lbl_state.configure(text="正常")
+            self.lbl_state.configure(text="正常", fg=ACCENT)
 
         self._append("—— USB 配置 ——", "dim")
         self._append(f"persist.vendor.usb.config = {info['persist_vendor'] or '(空)'}",
@@ -2199,33 +1792,36 @@ class LinkDiagWindow(tk.Toplevel):
         self._run_fix(restore=True)
 
     def _run_fix(self, restore=False):
+        if self.running or self.app.busy or self._closed:
+            return
         self.running = True
-        self.app._set_busy(True)
         set_enabled(self.btn_fix, False)
         set_enabled(self.btn_restore, False)
+        set_enabled(self.btn_refresh, False)
         self.lbl_state.configure(text="正在恢复…" if restore else "正在修复…")
 
         def work():
-            try:
-                if restore:
-                    ok, info = self.app.client.restore_usb_binding()
-                else:
-                    ok, info = self.app.client.fix_usb_binding()
-            except Exception as e:
-                ok, info = False, {"error": str(e)}
+            if restore:
+                return self.app.client.restore_usb_binding()
+            return self.app.client.fix_usb_binding()
 
-            def done():
-                self.running = False
-                self.app._set_busy(False)
-                if not self._alive():
-                    return
-                set_enabled(self.btn_fix, True)
-                set_enabled(self.btn_restore, True)
-                self.refresh()
+        def done(_result):
+            self._fix_done()
 
-            self.after(0, done)
+        def failed(e):
+            self.app.log(f"✗ USB 链路修复失败：{e}")
+            self._fix_done()
 
-        threading.Thread(target=work, daemon=True).start()
+        self.app.run_task(work, on_done=done, on_error=failed)
+
+    def _fix_done(self):
+        self.running = False
+        if not self._alive():
+            return
+        set_enabled(self.btn_fix, True)
+        set_enabled(self.btn_restore, True)
+        set_enabled(self.btn_refresh, True)
+        self.refresh()
 
     def _close(self):
         self._closed = True
@@ -2240,11 +1836,11 @@ class ShellWindow(tk.Toplevel):
         self.app = app
         self.running = False
         self._closed = False
-        self._owns_busy = False
         self.mode_var = tk.StringVar(value="shell")
         self.cmd_var = tk.StringVar()
         self._history = []          # 本次会话输入过的命令，↑/↓ 翻
         self._hist_pos = -1
+        self._lynk_probe_after = None
 
         self.title("ADB 命令终端")
         apply_window_icon(self)
@@ -2297,7 +1893,7 @@ class ShellWindow(tk.Toplevel):
         tk.Label(lynk_row, text=f"{LYNK_PKG}", bg=PANEL, fg=FG_DIM,
                  font=("Consolas", 8)).pack(side="right")
         # 打开终端时先探一次当前状态，让用户知道要不要点
-        self.after(300, self.refresh_lynk_state)
+        self._schedule_lynk_probe(300)
 
         # 输入行
         entry_box = flat_panel(self)
@@ -2373,8 +1969,10 @@ class ShellWindow(tk.Toplevel):
         self._preset_buttons = []
         for i, (label, mode, cmd) in enumerate(ADB_PRESETS):
             b = make_button(self.preset_box, label,
-                            lambda m=mode, c=cmd, l=label: self.on_preset(m, c, l))
+                            lambda m=mode, c=cmd: self.on_preset(m, c))
             b.grid(row=i // cols, column=i % cols, padx=3, pady=3, sticky="ew")
+            if self.running:
+                set_enabled(b, False)
             self._preset_buttons.append(b)
         for c in range(cols):
             self.preset_box.grid_columnconfigure(c, weight=1)
@@ -2448,7 +2046,7 @@ class ShellWindow(tk.Toplevel):
         return "break"
 
     # ---------- 执行 ----------
-    def on_preset(self, mode: str, cmd: str, label: str):
+    def on_preset(self, mode: str, cmd: str):
         if self.running:
             return
         if getattr(self.app, "busy", False):
@@ -2474,7 +2072,6 @@ class ShellWindow(tk.Toplevel):
             self._append("⚠ 没有连接车机，先选设备", "err")
             return
 
-        self.running = True
         self.mode_var.set("shell")
         self.cmd_var.set(LYNK_GRANT_CMD)
         self._append(f"[{time.strftime('%H:%M:%S')}] [authorize] {LYNK_GRANT_CMD}", "cmd")
@@ -2482,12 +2079,23 @@ class ShellWindow(tk.Toplevel):
 
         def work():
             code, out = self.app.client.shell_cmd(LYNK_GRANT_CMD, timeout=60)
-            self.after(0, lambda: self._lynk_grant_done(code, out))
+            if code != 0:
+                return code, out, False, ""
+            ok, detail = self._probe_lynk_state()
+            return code, out, ok, detail
 
-        threading.Thread(target=work, daemon=True).start()
+        self.app.run_task(
+            work,
+            on_started=lambda _token: self._begin_running_ui("授权中…"),
+            on_done=lambda result: self._lynk_grant_done(*result),
+            on_error=self._lynk_grant_error,
+        )
 
-    def _lynk_grant_done(self, code: int, out: str):
-        self.running = False
+    def _lynk_grant_done(self, code: int, out: str, ok: bool, detail: str):
+        if not self._alive():
+            return
+        self._end_running_ui()
+        self.lbl_target.configure(text=self._target_short())
         text = (out or "").strip()
         if text:
             self._append(text if text.endswith("\n") else text + "\n")
@@ -2498,8 +2106,6 @@ class ShellWindow(tk.Toplevel):
             self.lbl_lynk_state.configure(text="授权失败", fg=RED)
             return
 
-        # 立刻回读状态确认，不指望命令自身输出
-        ok, detail = self._probe_lynk_state()
         if ok:
             self._append("✓ 授权完成：安装权限 = allow，WRITE_SECURE_SETTINGS = granted", "ok")
             self._append_info("现在可以在 Lynk 管家里点上传记录安装 APK 了（重启不丢，卸载才需重做）")
@@ -2508,50 +2114,93 @@ class ShellWindow(tk.Toplevel):
             self._append(f"⚠ 命令执行了但状态未到位：{detail}", "warn")
             self.lbl_lynk_state.configure(text="状态异常", fg=AMBER)
 
+    def _lynk_grant_error(self, err):
+        if not self._alive():
+            return
+        self._end_running_ui()
+        self._append(f"✗ 授权异常：{err}", "err")
+        self.lbl_lynk_state.configure(text="授权失败", fg=RED)
+
     def _probe_lynk_state(self):
-        """回读两项权限。返回 (是否都通过, 描述)。"""
+        """回读两项权限（单次 shell 往返）。返回 (是否都通过, 描述)。"""
         client = self.app.client
         if not client.serial:
             return False, "未连接设备"
 
-        code1, out1 = client.shell_cmd(
-            f"appops get {LYNK_PKG} REQUEST_INSTALL_PACKAGES", timeout=30)
-        code2, out2 = client.shell_cmd(
-            f"dumpsys package {LYNK_PKG} | grep 'WRITE_SECURE_SETTINGS: granted'",
-            timeout=30)
-
-        op_ok = code1 == 0 and "allow" in (out1 or "")
-        grant_ok = code2 == 0 and "granted=true" in (out2 or "")
+        code, out = client.shell_cmd(LYNK_VERIFY_CMD, timeout=20)
+        text = out or ""
+        if LYNK_PROBE_MARK not in text:
+            reason = text.strip().splitlines()[-1] if text.strip() else f"返回码 {code}"
+            return False, f"读取失败：{reason}"
+        op_part, grant_part = text.split(LYNK_PROBE_MARK, 1)
+        op_ok = "allow" in op_part
+        grant_ok = "granted=true" in grant_part
 
         if op_ok and grant_ok:
             return True, "ok"
         parts = []
         if not op_ok:
-            parts.append(f"安装权限={(out1 or '').strip() or '读取失败'}")
+            op_text = op_part.strip()
+            last_line = op_text.splitlines()[-1] if op_text else "读取失败"
+            parts.append(f"安装权限={last_line}")
         if not grant_ok:
             parts.append("WRITE_SECURE_SETTINGS 未授予")
         return False, "；".join(parts)
 
+    def _cancel_lynk_probe_timer(self):
+        if self._lynk_probe_after is not None:
+            try:
+                self.after_cancel(self._lynk_probe_after)
+            except tk.TclError:
+                pass
+            self._lynk_probe_after = None
+
+    def _schedule_lynk_probe(self, delay_ms):
+        if self._closed:
+            return
+        self._cancel_lynk_probe_timer()
+        try:
+            self._lynk_probe_after = self.after(
+                delay_ms, self._run_scheduled_lynk_probe
+            )
+        except tk.TclError:
+            pass
+
+    def _run_scheduled_lynk_probe(self):
+        self._lynk_probe_after = None
+        self.refresh_lynk_state()
+
     def refresh_lynk_state(self):
         """打开终端时探测一次，把当前状态显示在按钮旁边。"""
+        if self._closed:
+            return
         if not self.app.client.serial:
             self.lbl_lynk_state.configure(text="未连接设备", fg=FG_DIM)
             return
+        if self.running or self.app.busy:
+            self.lbl_lynk_state.configure(text="主窗口忙，稍后检测", fg=FG_DIM)
+            self._schedule_lynk_probe(800)
+            return
 
-        def work():
-            ok, detail = self._probe_lynk_state()
-            def upd():
-                if not self._alive():
-                    return
-                if ok:
-                    self.lbl_lynk_state.configure(text="✓ 已授权", fg=ACCENT)
-                elif detail == "未连接设备":
-                    self.lbl_lynk_state.configure(text="未连接设备", fg=FG_DIM)
-                else:
-                    self.lbl_lynk_state.configure(text="未授权，点左侧按钮", fg=AMBER)
-            self.after(0, upd)
+        self.lbl_lynk_state.configure(text="检测中…", fg=FG_DIM)
+        self.app.run_task(
+            self._probe_lynk_state,
+            on_done=self._lynk_state_done,
+            on_error=lambda e: self._lynk_state_done((False, f"读取失败：{e}")),
+        )
 
-        threading.Thread(target=work, daemon=True).start()
+    def _lynk_state_done(self, result):
+        ok, detail = result
+        if not self._alive():
+            return
+        if ok:
+            self.lbl_lynk_state.configure(text="✓ 已授权", fg=ACCENT)
+        elif detail == "未连接设备":
+            self.lbl_lynk_state.configure(text="未连接设备", fg=FG_DIM)
+        elif detail.startswith("读取失败"):
+            self.lbl_lynk_state.configure(text="状态读取失败，点按钮重试", fg=AMBER)
+        else:
+            self.lbl_lynk_state.configure(text="未授权，点左侧按钮", fg=AMBER)
 
     def on_run(self):
         if self.running:
@@ -2589,38 +2238,47 @@ class ShellWindow(tk.Toplevel):
             self._history = self._history[-200:]
         self._hist_pos = -1
         self._append(f"[{mode}] {cmd}", "cmd")
-        self._set_running(True)
 
         def work():
-            try:
-                if mode == "shell":
-                    code, out = self.app.client.shell_cmd(cmd)
-                else:
-                    code, out = self.app.client.adb_cmd(cmd)
-            except Exception as e:
-                code, out = -1, f"执行异常：{e}"
-            self.after(0, lambda: self._done(code, out))
+            if mode == "shell":
+                return self.app.client.shell_cmd(cmd)
+            return self.app.client.adb_cmd(cmd)
 
-        threading.Thread(target=work, daemon=True).start()
+        self.app.run_task(
+            work,
+            on_started=lambda _token: self._begin_running_ui("执行中…"),
+            on_done=lambda result: self._done(result[0], result[1]),
+            on_error=lambda e: self._done(-1, f"执行异常：{e}"),
+        )
 
     def _run_shot(self):
-        self._set_running(True)
+        if self.running or self.app.busy:
+            return
+        if not self.app.client.serial:
+            self._append("✗ 尚未选择设备，请先点「重新检测」", "err")
+            return
         self._append("截图 → 拉回本地 logs/ …", "cmd")
 
         def work():
-            try:
-                local = self.app.client.screenshot()
-                code, out = (0, local) if local else (-1, "截图失败（详见主日志）")
-            except Exception as e:
-                code, out = -1, f"执行异常：{e}"
-            self.after(0, lambda: self._done(code, out, is_shot=True))
+            local = self.app.client.screenshot()
+            return (0, local) if local else (-1, "截图失败（详见主日志）")
 
-        threading.Thread(target=work, daemon=True).start()
+        self.app.run_task(
+            work,
+            on_started=lambda _token: self._begin_running_ui("截图中…"),
+            on_done=lambda result: self._done(
+                result[0], result[1], is_shot=True
+            ),
+            on_error=lambda e: self._done(
+                -1, f"执行异常：{e}", is_shot=True
+            ),
+        )
 
     def _done(self, code, out, is_shot=False):
         if not self._alive():
             return
-        self._set_running(False)
+        self._end_running_ui()
+        self.lbl_target.configure(text=self._target_short())
         if is_shot:
             if code == 0 and out:
                 self._append(f"✓ 已保存：{out}", "ok")
@@ -2642,37 +2300,43 @@ class ShellWindow(tk.Toplevel):
                 self._append("⚠ 链路可能已断开，回主窗口点「重新检测」", "warn")
         self.entry.focus_set()
 
-    def _set_running(self, running: bool):
-        self.running = running
-        set_enabled(self.btn_run, not running)
+    def _begin_running_ui(self, status_text="执行中…"):
+        self.running = True
+        set_enabled(self.btn_run, False)
         for b in self._preset_buttons:
-            set_enabled(b, not running)
-        if running:
-            self.lbl_state.configure(text="执行中…")
-            # 与主窗口互斥：终端和上传/安装共用同一个 AdbClient 与同一条 USB 通道，
-            # 并发会让 push 进度和命令输出互相穿插甚至断链
-            self.app._set_busy(True)
-            self._owns_busy = True
-        else:
-            self.lbl_state.configure(text="就绪")
-            self._release_busy()
+            set_enabled(b, False)
+        set_enabled(self.btn_lynk_grant, False)
+        self.lbl_state.configure(text=status_text)
 
-    def _release_busy(self):
-        if getattr(self, "_owns_busy", False):
-            self._owns_busy = False
-            self.app._set_busy(False)
+    def _end_running_ui(self):
+        self.running = False
+        set_enabled(self.btn_run, True)
+        for b in self._preset_buttons:
+            set_enabled(b, True)
+        set_enabled(self.btn_lynk_grant, True)
+        self.lbl_state.configure(text="就绪")
 
     def _close(self):
         self._closed = True
-        # 命令还在跑就关窗：必须把主窗口的互斥还回去，否则主界面按钮永久禁用
-        self._release_busy()
+        self._cancel_lynk_probe_timer()
         self.destroy()
 
 
 def main():
     if "--selftest" in sys.argv:
-        print("adb:", find_adb())
-        print("aapt2:", find_aapt2() or "未找到")
+        adb = find_adb()
+        aapt2 = find_aapt2()
+        icon = asset_path("assets", "icon.ico")
+        donate = asset_path("assets", "donate", "wechat.png")
+        print("adb:", adb if os.path.isfile(adb) else "未找到")
+        print("aapt2:", aapt2 or "未找到")
+        print("icon:", icon or "未找到")
+        print("donate:", donate or "未找到")
+        ok = (
+            os.path.isfile(adb) and bool(aapt2) and bool(icon) and bool(donate)
+        )
+        if not ok:
+            sys.exit(1)
         return
     enable_dpi_awareness()
     root = tk.Tk()

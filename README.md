@@ -179,15 +179,22 @@ adb shell setprop persist.sys.usb.config adb
 run.bat              主启动器（双击即用，自动找带 tkinter 的 Python）
 诊断启动.bat         带控制台启动并先跑自检，打不开时排错用
 build_release.bat    打包发布（PyInstaller + 内置 adb/aapt2 + zip）
-lynk_adb_tool.py     主程序
+lynk_adb_tool.py     主程序（界面与业务编排）
+lynk_adb_core.py     核心层（adb 封装、设备解析、APK 元数据、任务工具）
 ```
 
 启动器会自动枚举便携 `python\`、uv 安装目录和 PATH，不再依赖写死的版本号；
 找不到带 tkinter 的 Python 时会明确提示，而不是闪退。
 
 adb 会自动从 `tools\adb\`、Android SDK 或 PATH 查找，aapt2 会从 `tools\aapt2\`、
-SDK 的 `build-tools` 查找（也可用环境变量 `LYNK_AAPT2` 直接指定），也可以在界面里手动指定 adb。
-命令行运行 `python lynk_adb_tool.py --selftest` 可快速查看两者的解析结果。
+SDK 的 `build-tools` 查找（也可用环境变量 `LYNK_ADB` / `LYNK_AAPT2` 直接指定），也可以在界面里手动指定 adb。
+命令行运行 `python lynk_adb_tool.py --selftest` 可快速查看 adb、aapt2 与资源文件的解析结果。
+
+跑一遍单元测试（覆盖命令解析、APK 导出清理、链路诊断以及后台任务生命周期）：
+
+```bat
+python -m unittest discover -s tests -v
+```
 
 运行时会生成 `logs\`（logcat 与截图落盘）和 `label_cache.json`（应用名缓存），两者都已在
 `.gitignore` 中忽略，不会进仓库。
@@ -232,5 +239,3 @@ release\LynkAdbTool-win64.zip
 
 本项目使用 [MIT License](LICENSE)。  
 分发的 Android platform-tools 归 Google 所有，遵循 Apache 2.0 许可。
-
-

@@ -8,8 +8,6 @@ if exist "%~dp0python\python.exe" call :accept "%~dp0python\python.exe"
 if defined PY goto found
 call :scan "%APPDATA%\uv\python"
 if defined PY goto found
-call :scan "E:\Code\_tools\uv\python"
-if defined PY goto found
 for %%P in (python.exe) do call :accept "%%~$PATH:P"
 if defined PY goto found
 

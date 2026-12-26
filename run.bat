@@ -13,8 +13,6 @@ rem 2) uv-managed CPython: enumerate cpython-* (version numbers change), keep
 rem    the first candidate that can actually import tkinter
 call :scan "%APPDATA%\uv\python"
 if defined PYW goto run
-call :scan "E:\Code\_tools\uv\python"
-if defined PYW goto run
 
 rem 3) PATH fallback
 for %%P in (pythonw.exe) do call :accept "%%~$PATH:P"

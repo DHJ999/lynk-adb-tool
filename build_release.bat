@@ -1,13 +1,12 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+set "PYINSTALLER_PKG=pyinstaller==6.22.3"
 
 set "PY="
 if exist "%~dp0python\python.exe" call :accept "%~dp0python\python.exe"
 if defined PY goto gotpy
 call :scan_py "%APPDATA%\uv\python"
-if defined PY goto gotpy
-call :scan_py "E:\Code\_tools\uv\python"
 if defined PY goto gotpy
 for %%P in (python.exe) do call :accept "%%~$PATH:P"
 
@@ -25,7 +24,7 @@ echo Using Python: %PY%
 if not errorlevel 1 goto have_pyinstaller
 
 echo Installing PyInstaller into %PY% ...
-"%PY%" -m pip install pyinstaller >nul 2>&1
+"%PY%" -m pip install --disable-pip-version-check "%PYINSTALLER_PKG%" >nul 2>&1
 "%PY%" -m PyInstaller --version >nul 2>&1
 if not errorlevel 1 goto have_pyinstaller
 
@@ -39,7 +38,7 @@ if errorlevel 1 (
 )
 set "PY=%~dp0.venv\Scripts\python.exe"
 echo Using Python: %PY%
-"%PY%" -m pip install --disable-pip-version-check pyinstaller
+"%PY%" -m pip install --disable-pip-version-check "%PYINSTALLER_PKG%"
 if errorlevel 1 (
     echo ERROR: PyInstaller install failed.
     pause
@@ -57,18 +56,14 @@ if errorlevel 1 (
 )
 
 set "OUT=release\LynkAdbTool"
-if not exist "%OUT%" mkdir "%OUT%"
+if exist "%OUT%" rd /s /q "%OUT%"
+mkdir "%OUT%"
 xcopy /e /i /y "dist\LynkAdbTool" "%OUT%" >nul
-
-rem drop leftovers from the previous build (old adb/aapt2 would be packaged again)
-if exist "%OUT%\tools\adb" rd /s /q "%OUT%\tools\adb"
-if exist "%OUT%\tools\aapt2" rd /s /q "%OUT%\tools\aapt2"
 
 set "ADB_DIR="
 if exist "%ANDROID_HOME%\platform-tools\adb.exe" set "ADB_DIR=%ANDROID_HOME%\platform-tools"
+if not defined ADB_DIR if exist "%ANDROID_SDK_ROOT%\platform-tools\adb.exe" set "ADB_DIR=%ANDROID_SDK_ROOT%\platform-tools"
 if not defined ADB_DIR if exist "%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe" set "ADB_DIR=%LOCALAPPDATA%\Android\Sdk\platform-tools"
-if not defined ADB_DIR if exist "D:\Android\Sdk\platform-tools\adb.exe" set "ADB_DIR=D:\Android\Sdk\platform-tools"
-if not defined ADB_DIR if exist "C:\Android\Sdk\platform-tools\adb.exe" set "ADB_DIR=C:\Android\Sdk\platform-tools"
 rem bare "for %%A in (adb.exe)" only looks in the current directory, so search PATH properly
 if not defined ADB_DIR call :find_adb_in_path
 
@@ -90,9 +85,6 @@ if exist "%~dp0tools\aapt2\aapt2.exe" set "AAPT2=%~dp0tools\aapt2\aapt2.exe"
 if not defined AAPT2 call :find_aapt2 "%ANDROID_HOME%"
 if not defined AAPT2 call :find_aapt2 "%ANDROID_SDK_ROOT%"
 if not defined AAPT2 call :find_aapt2 "%LOCALAPPDATA%\Android\Sdk"
-if not defined AAPT2 call :find_aapt2 "D:\Android\Sdk"
-if not defined AAPT2 call :find_aapt2 "C:\Android\Sdk"
-if not defined AAPT2 call :find_aapt2 "E:\Android\Sdk"
 rem derive from adb location: <sdk>\platform-tools\adb.exe or a sibling sdk\ directory
 if defined ADB_DIR if not defined AAPT2 call :find_aapt2_near "%ADB_DIR%"
 
@@ -107,7 +99,6 @@ if defined AAPT2 (
 
 copy /y README.md "%OUT%\" >nul
 copy /y LICENSE "%OUT%\" >nul
-if exist assets xcopy /e /i /y assets "%OUT%\assets" >nul
 
 if exist "release\LynkAdbTool-win64.zip" del /q "release\LynkAdbTool-win64.zip"
 powershell -NoProfile -Command "Compress-Archive -Path 'release\LynkAdbTool\*' -DestinationPath 'release\LynkAdbTool-win64.zip' -Force"
